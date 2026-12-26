@@ -48,14 +48,23 @@ function Hash-Bytes([byte[]]$Bytes) {
     try { return ([BitConverter]::ToString($hash.ComputeHash($Bytes))).Replace('-','').ToLowerInvariant() }
     finally { $hash.Dispose() }
 }
-function Atomic-Write([string]$Path,[byte[]]$Bytes) {
+function Atomic-Write([string]$Path,[byte[]]$Bytes,[switch]$StopMarker) {
     $null=Assert-LocalPath $Path
     $parent=Split-Path -Parent $Path
     [IO.Directory]::CreateDirectory($parent) | Out-Null
     $temporary=Join-Path $parent ('.bailong-uninstall-'+[Guid]::NewGuid().ToString('N')+'.tmp')
     try {
         [IO.File]::WriteAllBytes($temporary,$Bytes)
-        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary,$Path,[NullString]::Value) }
+        if ($StopMarker) {
+            # The supervisor can publish the child stop files at the same time.
+            # Only their presence matters. Never replace another writer's signal.
+            try { [IO.File]::Move($temporary,$Path) }
+            catch [IO.IOException] {
+                $null=Assert-LocalPath $Path
+                if (-not [IO.File]::Exists($Path)) { throw }
+            }
+        }
+        elseif ([IO.File]::Exists($Path)) { [IO.File]::Replace($temporary,$Path,[NullString]::Value) }
         else { [IO.File]::Move($temporary,$Path) }
     } finally { if ([IO.File]::Exists($temporary)) { [IO.File]::Delete($temporary) } }
 }
@@ -583,9 +592,9 @@ if($startupOwned) {
     $startupRemoved=$true
 }
 if($Edition -eq 'full') {
-    if([IO.Directory]::Exists($dataPath)) {Atomic-Write (Join-Path $dataPath 'uninstall.request') $utf8.GetBytes('uninstall requested')}
+    if([IO.Directory]::Exists($dataPath)) {Atomic-Write (Join-Path $dataPath 'uninstall.request') $utf8.GetBytes('uninstall requested') -StopMarker}
     if([IO.Directory]::Exists($bridgePath)) {
-        foreach($name in @('supervisor.stop','pet.stop','observer.stop')) {Atomic-Write (Join-Path $bridgePath $name) $utf8.GetBytes('uninstall requested')}
+        foreach($name in @('supervisor.stop','pet.stop','observer.stop')) {Atomic-Write (Join-Path $bridgePath $name) $utf8.GetBytes('uninstall requested') -StopMarker}
     }
     # Allow the supervisor's 20-second worker cleanup plus process exit time.
     $deadline=[DateTime]::UtcNow.AddSeconds(25)

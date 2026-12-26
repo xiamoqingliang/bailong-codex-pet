@@ -220,6 +220,25 @@ try {
     foreach($name in @('supervisor.stop','pet.stop','observer.stop')) {Require ([IO.File]::Exists((Join-Path $bridge $name))) 'Stop request missing for unsupported config'}
     $passed.Add('unsupported-config-preserves-registration-and-stops-helper')
 
+    $case=New-Case 'concurrent-stop' 'full'
+    $bridge=Join-Path $case.Data 'codex-integration\bridge'
+    $marker=Join-Path $bridge 'pet.stop'
+    Put $marker 'supervisor shutdown'
+    $held=[IO.File]::OpenRead($marker)
+    try { $result=Run-Uninstall $case } finally { $held.Dispose() }
+    Require ($result.Status -eq 'Uninstalled' -and [IO.File]::ReadAllText($marker) -eq 'supervisor shutdown') 'Existing stop signal was lost'
+    Require ([IO.File]::Exists((Join-Path $bridge 'observer.stop'))) 'Sibling stop signal missing'
+    Require ([IO.Directory]::GetFiles($bridge,'.bailong-uninstall-*.tmp').Length -eq 0) 'Temporary signal file not cleaned'
+    $passed.Add('concurrent-stop-marker-preserved')
+
+    $case=New-Case 'stop-is-directory' 'full'
+    $bad=Join-Path $case.Data 'codex-integration\bridge\pet.stop'
+    [IO.Directory]::CreateDirectory($bad)|Out-Null
+    $before=Hash $case.Config
+    Run-Uninstall $case -Failure
+    Require ([IO.Directory]::Exists($bad) -and (Hash $case.Config) -eq $before -and [IO.File]::Exists($case.ReceiptPath)) 'Invalid stop marker ignored'
+    $passed.Add('directory-not-a-stop-marker')
+
     $case=New-Case 'full-graceful' 'full'
     $bridge=Join-Path $case.Data 'codex-integration\bridge'
     $python=(Get-Command python.exe -CommandType Application -ErrorAction Stop|Select-Object -First 1).Source
