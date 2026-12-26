@@ -838,7 +838,9 @@ class InstallerTests(unittest.TestCase):
     def test_missing_uninstaller_or_bridge_dependency_is_rejected_before_install(self):
         for name in ("uninstall.ps1", "codex-integration/bridge/native_menu_shield.cs",
                      "codex-integration/bridge/animation_stream.py",
-                     "codex-integration/bridge/conversation_index.py"):
+                     "codex-integration/bridge/conversation_index.py",
+                     "codex-integration/bridge/thread_identity.py",
+                     "codex-integration/bridge/background_io.py"):
             path = self.root / name
             original = path.read_bytes()
             path.unlink()

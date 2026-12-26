@@ -11,7 +11,7 @@ def make_message_bubble(original_class):
     from math import ceil
     from PySide6.QtCore import Qt
     from PySide6.QtWidgets import QTextBrowser
-    from bailong_theme import SCROLLBAR_STYLE
+    from bailong_theme import SCROLLBAR_STYLE, style_bubble
     from ui_motion import MotionWindowMixin
 
     class MessageText(QTextBrowser):
@@ -87,7 +87,7 @@ def make_message_bubble(original_class):
             self.layout.addWidget(view)
 
         def set_scale_percent(self, value):
-            super().set_scale_percent(value)
+            style_bubble(self, value)
             # Rebuilt children of an already visible bubble otherwise stay
             # pending until the next event pass, leaving a stale layout height.
             for index in range(self.layout.count()):

@@ -856,6 +856,26 @@ class V051EngineTests(unittest.TestCase):
         self.assertGreater(pet.bubble._message_view.verticalScrollBar().maximum(), 0)
         pet.set_bubble_percent(100)
 
+    def test_bubbles_keep_single_design_font_across_content_and_scale_changes(self):
+        from PySide6.QtWidgets import QLabel, QTextBrowser
+        bubble = self.original.Bubble()
+        self.addCleanup(bubble.deleteLater)
+        self.addCleanup(bubble.hide)
+        for display in (lambda: bubble.task_result('进度', '正在处理。', lambda: None),
+                        lambda: bubble.message('第一行。\n第二行。'),
+                        lambda: bubble.quota([{'name': '示例', 'remaining': 80, 'resetsAt': None}]),
+                        bubble.size_preview):
+            display()
+            for percent in (100, 118, 150, 50):
+                bubble.set_scale_percent(percent)
+                controls = bubble.findChildren(QTextBrowser) + bubble.findChildren(QLabel)
+                self.assertTrue(controls)
+                for control in controls:
+                    self.assertEqual(control.font().families(), ['Microsoft YaHei'])
+                    self.assertEqual(control.font().pixelSize(), round(12 * percent / 100))
+                self.assertEqual(bubble.width(), round(bubble.base_width * percent / 100))
+                self.assertEqual(bubble.close_button.geometry().right(), bubble.width() - 6)
+
     def test_completion_and_progress_notifications_are_beside_pet(self):
         from PySide6.QtCore import QPoint
         pet = self.pet

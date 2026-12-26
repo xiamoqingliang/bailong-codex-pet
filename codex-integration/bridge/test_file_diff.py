@@ -56,6 +56,8 @@ class FilePanelTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         os.environ['QT_QPA_PLATFORM'] = 'offscreen'
+        from bridge_loader import load_original_module
+        load_original_module()
         from PySide6.QtWidgets import QApplication
         cls.app = QApplication.instance() or QApplication(['file-diff-test'])
 
@@ -79,6 +81,26 @@ class FilePanelTests(unittest.TestCase):
         self.app.processEvents()
         self.app.processEvents()
         return self.manager.panels['test']
+
+    def test_comparison_preserves_single_code_font_for_mixed_text(self):
+        panel = self.panel('@@ -1 +1 @@\n-name = "原文"\n+name = "新版"')
+        for editor in panel.editors:
+            self.assertEqual(editor.font().families(), ['Consolas'])
+            self.assertEqual(editor.font().pixelSize(), 12)
+
+    def test_chinese_after_emoji_keeps_its_position_and_change_colours(self):
+        from bailong_theme import DEFAULT_FONT_FAMILY
+        from file_diff import code_html
+        text = '🐉x中文<b>原文</b>'
+        panel = self.panel(text, 'add')
+        self.assertEqual(panel.after.toPlainText(), text)
+        formats = panel.after.document().begin().layout().formats()
+        runs = [(fmt.start, fmt.length) for fmt in formats
+                if fmt.format.fontFamilies() == [DEFAULT_FONT_FAMILY]]
+        self.assertEqual(runs, [(3, 2), (8, 2)])
+        self.assertTrue(all(fmt.format.background().color().name() == '#e7f4eb' for fmt in formats))
+        self.view.setHtml('<pre>' + code_html(text) + '</pre>')
+        self.assertEqual(self.view.toPlainText(), text)
 
     def test_one_horizontal_bar_keeps_last_rows_aligned_in_both_directions(self):
         from PySide6.QtGui import QTextCursor

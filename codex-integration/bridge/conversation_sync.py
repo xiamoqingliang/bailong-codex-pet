@@ -12,10 +12,11 @@ import hashlib
 import html
 import importlib
 import json
-import time
 import uuid
-from conversation_index import ACTIVE, MAX_DETAIL_CHARS, ConversationReader, text, timestamp, valid_id
-from file_diff import file_placeholder, create_file_views
+from background_io import HistoryWriter, backup_history, task_sync_class
+from conversation_index import (ACTIVE, MAX_DETAIL_CHARS, ConversationReader, IndexedMessages,
+                                text, timestamp, valid_id)
+from file_diff import code_html, file_placeholder, create_file_views
 
 
 def code_excerpt(value, max_lines=8, max_chars=800):
@@ -127,6 +128,10 @@ def _apply_fields(target, values):
         if key not in target or target[key] != value:
             target[key] = deepcopy(value) if isinstance(value, (list, dict)) else value
             changed = True
+        elif isinstance(value, IndexedMessages) and not isinstance(target[key], IndexedMessages):
+            # Adopt a verified read-only batch after loading a plain JSON file.
+            # The persisted value hasn't changed, so no write is necessary.
+            target[key] = value
     return changed
 
 
@@ -167,6 +172,33 @@ def _display_messages(turn):
     if messages[-1].get('role') == 'assistant' and not suffix.startswith('\n\n'):
         return [*messages[:-1], dict(messages[-1], text=messages[-1]['text'] + suffix)]
     return [*messages, {'role': 'assistant', 'text': suffix.lstrip('\n'), 'phase': 'commentary'}]
+
+
+def _append_plain_tail(view, previous, updated):
+    """Extend the final plain paragraph without laying out the entire chat."""
+    end = '</p>'
+    if not previous or not previous.endswith(end) or not updated.endswith(end):
+        return False
+    boundary = len(previous) - len(end)
+    if len(updated) <= len(previous) or not updated.startswith(previous[:boundary]):
+        return False
+    marker = '<p style="white-space:pre-wrap">'
+    start = previous.rfind(marker)
+    if start < 0 or '<' in previous[start + len(marker):boundary]:
+        return False
+    extra = updated[boundary:-len(end)]
+    if '<' in extra:
+        return False  # A new block, link or file placeholder needs normal rendering.
+    text_tail = html.unescape(extra)
+    if any(ch in text_tail for ch in ('\n', '\r', '\u2028', '\u2029')):
+        return False
+    from PySide6.QtGui import QTextCursor
+    cursor = QTextCursor(view.document())
+    cursor.movePosition(QTextCursor.MoveOperation.End)
+    if cursor.charFormat().isAnchor() or not cursor.block().text():
+        return False
+    cursor.insertText(text_tail)
+    return True
 
 
 def merge_thread(chat, record, running_turn=None):
@@ -238,6 +270,8 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             self._history_scroll_pending = False
             self._history_restore_busy = False
             self._opening_history = False
+            self._history_pending = False
+            self._history_writer = None
             self._history_horizontal_position = 0
             self._history_render_busy = False
             self._file_targets = {}
@@ -261,8 +295,17 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             horizontal = self.window.view.horizontalScrollBar()
             horizontal.valueChanged.connect(self._remember_history_horizontal)
             horizontal.rangeChanged.connect(self._queue_history_scroll)
+            self.window.installEventFilter(self)
             self.window.view.installEventFilter(self)
             self.window.view.viewport().installEventFilter(self)
+            if background:
+                # Upstream also saves directly from task notifications and new().
+                self._history_writer = HistoryWriter(self)
+                # Desktop notifications may save before the first index poll.
+                # Protect existing, not-yet-migrated threads before that happens.
+                if any(valid_id(chat.get('threadId')) and chat.get('codexHistoryVersion') != 1
+                       for chat in self.store.conversations):
+                    self._backup_history()
             self._coalesce()
             self.conversation_sync = ConversationSync(self, (reader_factory or ConversationReader)(home), background=background)
             self.refresh_list()
@@ -280,6 +323,9 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             if self.enabled and toolbar is not None:
                 # Share the obstacle-aware placement used during pet dragging;
                 # the upstream positioner always puts the composer underneath.
+                if (getattr(toolbar, 'follows_owner_geometry', False)
+                        and getattr(toolbar, '_dragging', False)):
+                    return
                 toolbar.sync_geometry()
                 return
             super().position()
@@ -287,10 +333,11 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
         def _backup_history(self):
             if self._history_backup_done or not self.store.path.exists():
                 return
-            target = self.store.directory / 'backups' / f'conversations-before-thread-sync-{time.time_ns()}.json'
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open('xb') as stream:
-                stream.write(self.store.path.read_bytes())
+            if self._history_writer is not None:
+                self._history_writer.require_backup()
+                return
+            # Deterministic mode used by isolated non-background controllers.
+            backup_history(self.store.path)
             self._history_backup_done = True
 
         def _coalesce(self, aliases=None):
@@ -310,10 +357,14 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
         def refresh_list(self):
             from PySide6.QtCore import Qt
             from PySide6.QtWidgets import QListWidgetItem
-            visible = [chat for chat in self.store.conversations if not chat.get('codexHidden')]
             if self.active and self.active.get('codexHidden'):
                 self.active = None
                 self._active_removed = True
+            if not self._opening_history and not self.window.isVisible():
+                self._history_pending = True
+                return
+            self._history_pending = False
+            visible = [chat for chat in self.store.conversations if not chat.get('codexHidden')]
             self.window.list.blockSignals(True)
             self.window.list.clear()
             for chat in reversed(visible):
@@ -369,6 +420,12 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             super().receive(kind, value)
             if kind in ('thread', 'codex_turn'):
                 self.conversation_sync.request()
+
+        def finish(self):
+            # A fast local turn can begin and finish between two polls.
+            if self.running_chat is not None:
+                self.conversation_sync.invalidate(self.running_chat)
+            return super().finish()
 
         def _toggle_tool_detail(self, url):
             if url.scheme() not in ('bailong-tool', 'bailong-summary', 'bailong-group') or url.query() or url.fragment() or url.host():
@@ -478,6 +535,9 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
 
         def eventFilter(self, watched, event):
             from PySide6.QtCore import QEvent, Qt
+            if (watched is self.window and event.type() == QEvent.Type.Show
+                    and self._history_pending and not self._opening_history):
+                self.refresh_list()
             if watched in (self.window.view, self.window.view.viewport()):
                 if event.type() in (QEvent.Type.Wheel, QEvent.Type.MouseButtonPress):
                     self._history_user_scroll()
@@ -565,7 +625,7 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             detail = entry.get('value') or {}
             if detail.get('available'):
                 def pre(body):
-                    return '<pre style="font-family:Consolas,monospace;background-color:#f0eaf8;white-space:pre-wrap">' + html.escape(body) + '</pre>'
+                    return '<pre style="font-family:Consolas;background-color:#f0eaf8;white-space:pre-wrap">' + code_html(body) + '</pre>'
                 if command:
                     snippet, shortened = code_excerpt(detail.get('command'), max_lines=6, max_chars=500)
                     parts.append('<h4>命令' + ('（节选）' if shortened else '') + '</h4>' + pre(snippet))
@@ -612,6 +672,9 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             return ''.join(content)
 
         def render(self):
+            if not self._opening_history and not self.window.isVisible():
+                self._history_pending = True
+                return
             chat = self.active
             if hasattr(self.window, 'set_chat_header'):
                 self.window.set_chat_header(chat)
@@ -696,9 +759,12 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             if self._render_key != chat['id'] or rendered != self._render_html:
                 self._history_render_busy = True
                 try:
-                    if self.file_views is not None:
-                        self.file_views.before_document_reset()
-                    self.window.view.setHtml(rendered)
+                    appended = (self._render_key == chat['id'] and not self._file_targets
+                                and _append_plain_tail(self.window.view, self._render_html, rendered))
+                    if not appended:
+                        if self.file_views is not None:
+                            self.file_views.before_document_reset()
+                        self.window.view.setHtml(rendered)
                 finally:
                     self._history_render_busy = False
             if self.file_views is not None:
@@ -740,6 +806,9 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             sync = getattr(self, 'conversation_sync', None)
             if sync is not None:
                 sync.close()
+            writer = getattr(self, '_history_writer', None)
+            if writer is not None:
+                writer.close()
             return super().shutdown()
 
     return LinkedController
@@ -752,6 +821,7 @@ class ConversationSync:
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='bailong-history') if background else None
         self.future = None
         self.detail_futures = {}
+        self._applied = {}
         self.closed = False
         self.available = None
         self.error_type = None
@@ -765,6 +835,9 @@ class ConversationSync:
     def request(self):
         if self.executor is not None and not self.closed:
             self.poll()
+
+    def invalidate(self, chat):
+        self._applied.pop(chat['id'], None)
 
     def poll(self):
         if self.closed:
@@ -819,6 +892,8 @@ class ConversationSync:
         records = snapshot['threads']
         aliases = {key: record['threadId'] for key, record in records.items()}
         changed = controller._coalesce(aliases)
+        previous = {} if changed else getattr(self, '_applied', {})
+        applied = {}
         by_id = {record['threadId']: record for record in records.values()}
         for chat in controller.store.conversations:
             record = records.get(chat.get('threadId')) or by_id.get(chat.get('threadId'))
@@ -827,7 +902,16 @@ class ConversationSync:
             if chat.get('codexHistoryVersion') != 1:
                 controller._backup_history()
             running = controller.running_turn if controller.running_chat is chat else None
+            # A streaming turn may have changed in place on the GUI thread.
+            # Always reconcile it and the first snapshot after it finishes.
+            revision = record.get('historyRevision')
+            if revision is not None and running is None and record.get('historyAvailable'):
+                signature = (id(chat), record['threadId'], revision, record['title'], record['cwd'])
+                applied[chat['id']] = signature
+                if previous.get(chat['id']) == signature:
+                    continue
             changed |= merge_thread(chat, record, running)
+        self._applied = applied
         if changed:
             controller.dirty = True
             controller.refresh_list()
@@ -850,6 +934,8 @@ def install_conversation_sync(original=None):
         return ui.ChatController
     ui.ChatController = make_controller_class(ui.ChatController)
 
+    if not getattr(sync.DesktopTaskSync, '_background_reader', False):
+        sync.DesktopTaskSync = task_sync_class(sync.DesktopTaskSync)
     sync.DesktopTaskSync.history = notification_history
     sync.DesktopTaskSync.excluded = excluded_thread_ids
     return ui.ChatController

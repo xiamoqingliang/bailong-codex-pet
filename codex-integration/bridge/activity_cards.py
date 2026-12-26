@@ -334,7 +334,8 @@ def create_activity_cards(original, pet, on_activate=None):
         def eventFilter(self, watched, event):
             if watched is self.owner:
                 if event.type() in (QEvent.Type.Move, QEvent.Type.Resize):
-                    self.sync_geometry()
+                    if not getattr(getattr(self.owner, 'toolbar', None), 'follows_owner_geometry', False):
+                        self.sync_geometry()
                 elif event.type() in (QEvent.Type.Show, QEvent.Type.Hide, QEvent.Type.WindowStateChange):
                     self.sync_visibility()
             return super().eventFilter(watched, event)

@@ -4,7 +4,17 @@ import html
 from itertools import zip_longest
 import re
 
+from bailong_theme import DEFAULT_FONT_FAMILY
+
 HUNK = re.compile(r'^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@')
+# Keep the code font for Latin text. Select the UI font only for Chinese
+# text and punctuation, avoiding a system-wide fallback search in Qt.
+_CHINESE = re.compile('[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff01-\uff60]+')
+
+
+def code_html(body):
+    escaped = html.escape(body)
+    return _CHINESE.sub(rf'<span style="font-family:{DEFAULT_FONT_FAMILY}">\g<0></span>', escaped)
 
 
 def comparison_rows(diff, kind):
@@ -61,14 +71,14 @@ def render_file_diff(change):
         # One text block also keeps very large added files responsive; no
         # needless empty original column or per-line table cells are needed.
         return ('<h4 style="color:#4f8172">新增文件 · 完整内容</h4>'
-                '<pre style="font-family:Consolas,monospace;white-space:pre;background-color:#e7f4eb">' +
-                html.escape(change.get('diff') or '') + '</pre>')
+                '<pre style="font-family:Consolas;white-space:pre;background-color:#e7f4eb">' +
+                code_html(change.get('diff') or '') + '</pre>')
     if change.get('kind') == 'delete':
         return ('<p style="color:#89739f">红色为已删除的原文件内容。</p>'
                 '<table width="100%" border="0" cellspacing="1" cellpadding="3">'
                 '<tr bgcolor="#e9e0f3"><th width="50%">原文件</th><th width="50%">新文件</th></tr>'
-                '<tr><td valign="top" bgcolor="#fbe9ec"><pre style="font-family:Consolas,monospace;white-space:pre">' +
-                html.escape(change.get('diff') or '') + '</pre></td>'
+                '<tr><td valign="top" bgcolor="#fbe9ec"><pre style="font-family:Consolas;white-space:pre">' +
+                code_html(change.get('diff') or '') + '</pre></td>'
                 '<td valign="top">文件已删除。</td></tr></table>')
     rows = comparison_rows(change.get('diff') or '', change.get('kind'))
     parts = ['<p style="color:#89739f">红色：删除或修改前；绿色：新增或修改后。</p>',
@@ -87,9 +97,9 @@ def render_file_diff(change):
             background = color if changed else '#fbf9ff'
             label = (str(number).rjust(4) + '  ') if number is not None else '      '
             parts.append('<td width="50%" valign="top" bgcolor="' + background +
-                         '"><pre style="font-family:Consolas,monospace;white-space:pre;margin:0">' +
+                         '"><pre style="font-family:Consolas;white-space:pre;margin:0">' +
                          '<span style="color:#89739f">' + label + '</span>' +
-                         (html.escape(value) if value else '&#160;') + '</pre></td>')
+                         (code_html(value) if value else '&#160;') + '</pre></td>')
         parts.append('</tr>')
     if not rows:
         parts.append('<tr><td colspan="2">空文件或未提供文本差异。</td></tr>')
@@ -107,7 +117,7 @@ def create_file_views(view):
     Long file lines scroll inside these child widgets, so they cannot widen
     the surrounding conversation or move ordinary messages horizontally.
     """
-    from PySide6.QtCore import QObject, QEvent, QTimer, QSizeF, Qt, QRect
+    from PySide6.QtCore import QObject, QEvent, QTimer, QSizeF, Qt, QRect, QRegularExpression
     from PySide6.QtGui import (QColor, QFont, QTextCharFormat, QTextCursor,
                               QTextFormat, QSyntaxHighlighter, QPyTextObject)
     from PySide6.QtWidgets import (QFrame, QWidget, QVBoxLayout, QHBoxLayout,
@@ -116,6 +126,7 @@ def create_file_views(view):
 
     object_type = int(QTextFormat.ObjectTypes.UserObject) + 72
     token_property = int(QTextFormat.Property.UserProperty) + 72
+    chinese = QRegularExpression(_CHINESE.pattern)
 
     class LineColors(QSyntaxHighlighter):
         palette = {'old': ('#fbe9ec', '#8f3547'), 'new': ('#e7f4eb', '#246b43'),
@@ -137,6 +148,14 @@ def create_file_views(view):
                 fmt.setForeground(QColor(foreground))
                 # Qt indexes UTF-16 units. Exclude the block's paragraph mark.
                 self.setFormat(0, self.currentBlock().length() - 1, fmt)
+            if not value.isascii():
+                # Qt matches return UTF-16 offsets even after emoji.
+                runs = chinese.globalMatch(value)
+                while runs.hasNext():
+                    run = runs.next()
+                    fmt = self.format(run.capturedStart())
+                    fmt.setFontFamilies([DEFAULT_FONT_FAMILY])
+                    self.setFormat(run.capturedStart(), run.capturedLength(), fmt)
 
         def mark_empty_changes(self, editor, lines):
             # An empty block has no characters to highlight. Paint the row
@@ -173,7 +192,7 @@ def create_file_views(view):
                 editor.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
                 editor.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
                 editor.setFont(QFont('Consolas', 10))
-                editor.setStyleSheet('QPlainTextEdit {font-family:Consolas,"Microsoft YaHei UI";font-size:12px;'
+                editor.setStyleSheet('QPlainTextEdit {font-size:12px;'
                                     'background:white;color:#38294d;border:1px solid #e4daed;border-radius:3px;}' + SCROLLBAR_STYLE)
                 editor.setAccessibleName(label + '代码')
                 layout.addWidget(heading)

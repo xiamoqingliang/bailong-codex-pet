@@ -283,6 +283,19 @@ def main():
 
     try:
         check_loading_host()
+        if (app.platformName() != 'offscreen'
+                and original.QSettings().value('syncCodexTasks', True, type=bool)):
+            import chat_ui
+            from chat_backend import data_directory
+            from activity_source import snapshot
+            from background_io import prefetch_history
+
+            def active_desktop_task():
+                current = snapshot(app_started_at=starting_host_birth)
+                return any(not item['external'] and item['state'] == 'running'
+                           for item in current['sessions'])
+
+            prefetch_history(chat_ui, data_directory(), active_desktop_task)
         widget = LinkedPet()
         check_loading_host()
         widget.loading = False
@@ -322,10 +335,26 @@ def main():
             self.last_report = 0.0
             self.last_signature = None
             self.last_position = None
+            self.last_tick = None
+            self.long_ticks = 0
+            self.very_long_ticks = 0
+            self.max_tick_ms = 0
+            widget.tick.timeout.connect(self.measure_tick)
             self.timer = original.QTimer()
             self.timer.setInterval(300)
             self.timer.timeout.connect(self.update)
             self.timer.start()
+
+        def measure_tick(self):
+            # Observe the existing animation timer without adding a polling
+            # loop. The counters describe event-loop gaps, not video FPS.
+            now = time.monotonic()
+            if self.last_tick is not None:
+                delay = (now - self.last_tick) * 1000
+                self.max_tick_ms = max(self.max_tick_ms, delay)
+                self.long_ticks += delay > 50
+                self.very_long_ticks += delay > 100
+            self.last_tick = now
 
         def update(self):
             try:
@@ -353,6 +382,8 @@ def main():
                 elif self.last_active is not True or show_request or widget.manual_hidden:
                     widget.apply_native_hidden(False)
                 widget.dock_controls.refresh()
+                if not widget.isVisible() or not widget.tick.isActive():
+                    self.last_tick = None
                 toolbar.sync_visibility(active)
                 activity_runtime.poll(active, state)
                 self.last_active = active
@@ -370,6 +401,7 @@ def main():
                              widget.bubble.isVisible(), widget.bubble_timer.isActive(),
                              bool(getattr(widget, 'notification_bubble', None) and widget.notification_bubble.isVisible()))
                 if signature != self.last_signature or time.monotonic() - self.last_report >= 5:
+                    history_writer = getattr(widget.chat, '_history_writer', None)
                     save_status({
                         "pid": os.getpid(), "phase": "running", "updatedAt": time.time(),
                         "mode": "dedicated-toolbar", "upstreamVersion": "0.5.1", "fullSelected": active,
@@ -395,6 +427,18 @@ def main():
                         "chatTransport": "codex-desktop-owner-stream",
                         "chatHistorySyncAvailable": getattr(getattr(widget.chat, "conversation_sync", None), "available", None),
                         "chatHistorySyncError": getattr(getattr(widget.chat, "conversation_sync", None), "error_type", None),
+                        "taskReadsInBackground": getattr(widget.desktop_sync, '_background_reader', False),
+                        "historyWritesInBackground": history_writer is not None,
+                        "historyWritesCompleted": getattr(history_writer, 'saved', 0),
+                        "historyWriteFailures": getattr(history_writer, 'failures', 0),
+                        "historyBackupVerified": getattr(history_writer, 'backup_path', None) is not None,
+                        "historyBackupFailures": getattr(history_writer, 'backup_failures', 0),
+                        "lastHistoryCaptureMs": getattr(history_writer, 'capture_ms', 0),
+                        "lastTaskReadMs": getattr(widget.desktop_sync, 'last_read_ms', 0),
+                        "lastTaskApplyMs": getattr(widget.desktop_sync, 'last_apply_ms', 0),
+                        "uiGapsOver50ms": self.long_ticks,
+                        "uiGapsOver100ms": self.very_long_ticks,
+                        "maxUiGapSinceReportMs": round(self.max_tick_ms, 1),
                         "chatHistoryVisibleConversations": sum(not chat.get("codexHidden") for chat in widget.chat.store.conversations) if widget.chat else 0,
                         "chatHistoryTurns": sum(len(chat.get("turns", [])) for chat in widget.chat.store.conversations if not chat.get("codexHidden")) if widget.chat else 0,
                         **asset_status,
@@ -420,6 +464,7 @@ def main():
                     })
                     self.last_report = time.monotonic()
                     self.last_signature = signature
+                    self.max_tick_ms = 0
             except Exception:
                 log_error()
 
@@ -443,6 +488,10 @@ def main():
     try:
         result = 0 if widget.exit_reason is not None else app.exec()
     finally:
+        widget.desktop_sync.stop()
+        writer = getattr(getattr(widget, 'chat', None), '_history_writer', None)
+        if writer is not None:
+            writer.close()
         widget.close_decoder()
         activity_runtime.close()
         server.close()

@@ -1,8 +1,8 @@
 """Read only Codex thread-index metadata for the companion's activity cards.
 
-This module never reads transcript paths, message/title fallbacks, previews,
-tool items, error payloads, or logs. SQLite authorizers enforce column-level
-allowlists in addition to URI read-only mode and PRAGMA query_only.
+Only the segment ID suffix is projected from rollout metadata. No transcript
+files, message/title fallbacks, previews, tool items, error payloads or logs
+are read. SQLite authorizers enforce column-level allowlists.
 """
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ import sqlite3
 import time
 import unicodedata
 from urllib.parse import quote
+
+from thread_identity import current_segments
 
 SCHEMA_VERSION = 1
 MAX_ROOTS = 128
@@ -44,9 +46,14 @@ class UnsupportedSchema(Exception):
     pass
 
 
-def _authorizer(columns):
+def _authorizer(columns, *, segment_lookup=False):
     allowed_functions = {'count', 'max', 'coalesce', 'glob'}
     def authorize(action, first, second, database, trigger):
+        if segment_lookup and trigger == 'history_keys':
+            if action == sqlite3.SQLITE_READ and first == 'threads' and second == 'rollout_path':
+                return sqlite3.SQLITE_OK
+            if action == sqlite3.SQLITE_FUNCTION and second == 'substr':
+                return sqlite3.SQLITE_OK
         if action == sqlite3.SQLITE_READ:
             return (sqlite3.SQLITE_OK if first in columns
                     and (second in columns[first] or second == '') else sqlite3.SQLITE_DENY)
@@ -73,10 +80,23 @@ def open_index(path: Path, columns):
 
 
 def _check_schema(connection, tables):
+    available = {}
     for table, required in tables.items():
         present = {row['name'] for row in connection.execute(f'PRAGMA table_info("{table}")')}
         if not required <= present:
             raise UnsupportedSchema(table)
+        available[table] = present
+    return available
+
+
+def _segments(state):
+    # Permit the fixed suffix projection only for this query. The normal
+    # task reader cannot select the rollout_path column, even afterwards.
+    state.set_authorizer(_authorizer(STATE_COLUMNS, segment_lookup=True))
+    try:
+        return current_segments(state)
+    finally:
+        state.set_authorizer(_authorizer(STATE_COLUMNS))
 
 
 def plain_label(value, fallback=''):
@@ -121,22 +141,41 @@ def _latest_turns(history, thread_ids):
     """, tuple(thread_ids)).fetchall()
 
 
-def _unread_ordinals(history, roots):
-    receipts = [(key, row['first_unread_turn']) for key, row in roots.items()
-                if _identifier(row['first_unread_turn'])]
+def _latest_by_owner(history, roots, segments):
+    """Compare recency across segments, but keep ordinal ordering within each."""
+    if not roots:
+        return {}
+    owners = {logical: logical for logical in roots}
+    owners.update({segments[key]: key for key in roots if key in segments})
+    latest = {}
+    for turn in _latest_turns(history, owners):
+        logical = owners[turn['thread_id']]
+        if not _identifier(turn['turn_id']):
+            continue
+        current = latest.get(logical)
+        if current is None or (_timestamp(turn['started_at']) or 0, turn['thread_id'] == segments.get(logical)) > (
+                _timestamp(current['started_at']) or 0, current['thread_id'] == segments.get(logical)):
+            latest[logical] = turn
+    return latest
+
+
+def _unread_ordinals(history, roots, segments):
+    receipts = [(key, segment, row['first_unread_turn']) for key, row in roots.items()
+                if _identifier(row['first_unread_turn'])
+                for segment in (key, segments.get(key)) if segment is not None]
     if not receipts:
         return {}
-    placeholders = ','.join('(?,?)' for _ in receipts)
+    placeholders = ','.join('(?,?,?)' for _ in receipts)
     rows = history.execute(f"""
-        WITH unread(thread_id, turn_id) AS (VALUES {placeholders})
-        SELECT turn.thread_id, turn.rollout_ordinal FROM unread
+        WITH unread(logical_id, thread_id, turn_id) AS (VALUES {placeholders})
+        SELECT unread.logical_id, turn.rollout_ordinal FROM unread
         JOIN thread_turns turn ON turn.thread_id = unread.thread_id
                                AND turn.turn_id = unread.turn_id
     """, [field for pair in receipts for field in pair])
-    return {row['thread_id']: row['rollout_ordinal'] for row in rows}
+    return {row['logical_id']: row['rollout_ordinal'] for row in rows}
 
 
-def _restore_linked_activity(state, history, sessions, app_start, now):
+def _restore_linked_activity(state, history, sessions, app_start, now, segments):
     """Use a confirmed new turn in a linked task when its root projection lags."""
     roots = {row['thread_id']: row for row in sessions if not row['external'] and row['state'] != 'running'}
     if not roots or app_start is None:
@@ -155,8 +194,8 @@ def _restore_linked_activity(state, history, sessions, app_start, now):
     if not parents:
         return
     newest = {}
-    for turn in _latest_turns(history, parents):
-        parent = roots[parents[turn['thread_id']]]
+    for child_id, turn in _latest_by_owner(history, parents, segments).items():
+        parent = roots[parents[child_id]]
         started = _timestamp(turn['started_at'])
         root_turn = turn['root_turn_id']
         indexed_at = parent['completed_at']
@@ -167,8 +206,8 @@ def _restore_linked_activity(state, history, sessions, app_start, now):
                 or indexed_at is None or started < indexed_at
                 or not _identifier(root_turn) or root_turn in (turn['turn_id'], parent['turn_id'])):
             continue
-        if history.execute('SELECT 1 FROM thread_turns WHERE thread_id = ? AND turn_id = ? LIMIT 1',
-                           (parent['thread_id'], root_turn)).fetchone() is not None:
+        if history.execute('SELECT 1 FROM thread_turns WHERE thread_id IN (?,?) AND turn_id = ? LIMIT 1',
+                           (parent['thread_id'], segments.get(parent['thread_id']), root_turn)).fetchone() is not None:
             continue
         previous = newest.get(parent['thread_id'])
         if previous is None or started > previous[0]:
@@ -190,7 +229,7 @@ def snapshot(codex_home: Path | str | None = None, *, app_started_at=None,
     try:
         state = open_index(home / 'state_5.sqlite', STATE_COLUMNS)
         history = open_index(home / 'thread_history_1.sqlite', HISTORY_COLUMNS)
-        _check_schema(state, STATE_COLUMNS)
+        columns = _check_schema(state, STATE_COLUMNS)
         _check_schema(history, HISTORY_COLUMNS)
         total = state.execute(f'SELECT count(*) FROM threads t WHERE {ROOT_WHERE}').fetchone()[0]
         roots = state.execute(f"""
@@ -212,14 +251,12 @@ def snapshot(codex_home: Path | str | None = None, *, app_started_at=None,
         if not by_id:
             result.update(available=True)
             return result
-        latest = _latest_turns(history, by_id)
-        earliest_unread = _unread_ordinals(history, by_id)
-        sessions, seen = [], set()
-        for turn in latest:
-            thread_id, turn_id = turn['thread_id'], turn['turn_id']
-            if thread_id in seen or not _identifier(turn_id):
-                continue
-            seen.add(thread_id)
+        segments = _segments(state) if 'rollout_path' in columns['threads'] else {}
+        latest = _latest_by_owner(history, by_id, segments)
+        earliest_unread = _unread_ordinals(history, by_id, segments)
+        sessions = []
+        for thread_id, turn in latest.items():
+            turn_id = turn['turn_id']
             root = by_id[thread_id]
             started = _timestamp(turn['started_at'])
             completed = _timestamp(turn['completed_at'])
@@ -263,7 +300,7 @@ def snapshot(codex_home: Path | str | None = None, *, app_started_at=None,
                 'initial_visible': mapped == 'running' or recent_unread,
                 'routeUri': 'codex://threads/' + quote(thread_id, safe=''),
             })
-        _restore_linked_activity(state, history, sessions, app_start, now)
+        _restore_linked_activity(state, history, sessions, app_start, now, segments)
         priority = {'running': 0, 'failed': 1, 'completed': 2, 'unknown': 3, 'idle': 4}
         sessions.sort(key=lambda row: (priority[row['state']], -(row['updated_at'] or 0), row['key']))
         result.update(available=True, sessions=sessions)

@@ -36,6 +36,8 @@ def create_toolbar(original, pet, on_hide=None):
     )
 
     class BailongToolbar(MotionWindowMixin, QWidget):
+        follows_owner_geometry = True
+
         def __init__(self):
             super().__init__(pet, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
                              | Qt.WindowType.WindowStaysOnTopHint)
@@ -263,9 +265,9 @@ def create_toolbar(original, pet, on_hide=None):
                     self._dragging = True
                 if self._dragging:
                     point = self.owner.constrained_position(self._press_origin + delta, pointer)
+                    # Move dispatches an owner event synchronously. Its filter
+                    # positions all controls together, including both bubbles.
                     self.owner.move(self.constrained_owner_position(point, pointer))
-                    self.owner.position_bubble()
-                    self.sync_geometry()
                 return True
             if kind == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
                 self._press_global = None

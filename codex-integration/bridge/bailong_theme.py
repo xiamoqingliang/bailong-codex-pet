@@ -1,4 +1,6 @@
 """Shared palette for companion controls, menus and preferences."""
+DEFAULT_FONT_FAMILY = 'Microsoft YaHei UI'
+
 SCROLLBAR_STYLE = '''
 QScrollBar:vertical { background:#f0eaf8; width:9px; margin:2px 0; border:none; border-radius:4px; }
 QScrollBar::handle:vertical { background:#c7b6e5; min-height:26px; border-radius:4px; }
@@ -64,9 +66,52 @@ def configure_fonts(app):
             path = Path(os.environ.get('WINDIR', 'C:/Windows')) / 'Fonts' / name
             if path.is_file():
                 QFontDatabase.addApplicationFont(str(path))
-    app.setFont(QFont('Microsoft YaHei UI', 9))
+    app.setFont(QFont(DEFAULT_FONT_FAMILY, 9))
     if SCROLLBAR_STYLE not in app.styleSheet():
         app.setStyleSheet(app.styleSheet() + SCROLLBAR_STYLE)
+
+
+def style_bubble(bubble, percent):
+    """Apply the v051 bubble sizes with its original, taller YaHei text metrics.
+
+    The bundled scale handler reinstalls a font list on both the parent
+    and each text view. Qt resolves that list during the first layout, so
+    applying a second style after the handler returns would be too late.
+    """
+    from PySide6.QtWidgets import QLabel, QPushButton, QTextBrowser
+
+    bubble.scale_percent = max(50, min(150, int(percent)))
+    scale = bubble.scale_percent / 100
+    padding_x, padding_y = round(13 * scale), round(10 * scale)
+    size = round(12 * scale)
+    bubble.setFixedWidth(round(bubble.base_width * scale))
+    bubble.layout.setContentsMargins(padding_x, padding_y, padding_x, padding_y)
+    bubble.layout.setSpacing(max(2, round(5 * scale)))
+    text = f'color:#332644;font-size:{size}px;font-family:"Microsoft YaHei";'
+    bubble.setStyleSheet(
+        f'QLabel {{{text}}} QPushButton {{font-size:{size}px;}}'
+        'QProgressBar {background:#eee8f5;border:1px solid #c8b5dc;border-radius:5px;'
+        f'height:{round(14 * scale)}px;}} QProgressBar::chunk {{background:#a47bc9;border-radius:5px;}}')
+    for view in bubble.findChildren(QTextBrowser):
+        view.setFixedHeight(round((view.property('baseHeight') or 76) * scale))
+        view.setStyleSheet(f'QTextBrowser {{{text}background:transparent;border:0;}}')
+
+    close = bubble.close_button
+    side = max(16, round(24 * scale))
+    close.setFixedSize(side, side)
+    if bubble.layout.count():
+        first = bubble.layout.itemAt(0).widget()
+        if isinstance(first, QLabel):
+            first.setContentsMargins(0, 0, side + 4, 0)
+    for button in bubble.findChildren(QPushButton):
+        if button is not close:
+            button.setStyleSheet('color:#60358c;background:#eee5f7;border:0;border-radius:7px;'
+                                 f'padding:{max(3, round(7 * scale))}px;')
+    close.setStyleSheet('QPushButton {color:#776783;background:transparent;border:0;border-radius:8px;'
+                        f'font-size:{max(12, round(19 * scale))}px;}}'
+                        'QPushButton:hover {background:#eee5f7;color:#503768;}')
+    close.move(bubble.width() - side - 5, 5)
+    close.raise_()
 
 
 MENU_STYLE = '''

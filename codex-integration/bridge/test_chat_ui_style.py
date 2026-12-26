@@ -30,6 +30,25 @@ class ChatUiTests(unittest.TestCase):
             def say(self, *args): self.speech.append(args)
         cls.Pet = Pet
 
+    def test_default_family_and_chat_type_hierarchy(self):
+        from PySide6.QtWidgets import QLabel
+        from chat_ui_style import CHAT_STYLE
+        self.assertNotIn('font-family', CHAT_STYLE)
+        for window_type in (self.Composer, self.Window):
+            widget = window_type()
+            self.addCleanup(widget.deleteLater)
+            widget.ensurePolished()
+            title = widget.findChild(QLabel, 'ChatTitle')
+            for control in (title, widget.editor, widget.send_button, widget.status):
+                self.assertEqual(control.font().families(), self.app.font().families())
+            self.assertEqual(title.font().pixelSize(), 17)
+            self.assertGreaterEqual(int(title.font().weight()), 600)
+            self.assertEqual(widget.editor.font().pixelSize(), 13)
+            self.assertEqual(widget.send_button.font().pixelSize(), 13)
+            if window_type is self.Window:
+                self.assertEqual(widget.thread_title.font().pixelSize(), 14)
+                self.assertEqual(widget.path_label.font().pixelSize(), 11)
+
     def test_compact_window_send_stop_shortcut_and_close_signals(self):
         composer = self.Composer()
         sent, stopped, closed = [], [], []

@@ -2,7 +2,7 @@
 from bailong_theme import SCROLLBAR_STYLE
 
 CHAT_STYLE = '''
-QWidget { font-family:"Microsoft YaHei UI","Segoe UI"; font-size:13px; color:#574369; }
+QWidget { font-size:13px; color:#574369; }
 QFrame#ChatShell { background:#fbf9ff; border:1px solid #c7b6e5; border-radius:18px; }
 QFrame#ChatSidebar, QFrame#ChatConversation { background:white; border:1px solid #e4d9ef; border-radius:14px; }
 QFrame#ChatInput { background:#fbf9ff; border:1px solid #d9cbe5; border-radius:12px; }
@@ -37,7 +37,7 @@ QSizeGrip { width:12px; height:12px; background:transparent; }
 def make_chat_widgets(original_composer, original_window):
     from ui_motion import MotionWindowMixin
     from PySide6.QtCore import Qt, QPoint
-    from PySide6.QtGui import QFont, QShortcut, QKeySequence
+    from PySide6.QtGui import QShortcut, QKeySequence
     from PySide6.QtWidgets import (QWidget, QFrame, QVBoxLayout, QHBoxLayout, QLabel,
                                  QPushButton, QPlainTextEdit, QTextBrowser, QListWidget,
                                  QSplitter, QSizeGrip)
@@ -96,7 +96,7 @@ def make_chat_widgets(original_composer, original_window):
 
     def shell(owner, compact=False):
         owner.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        owner.setFont(QFont('Microsoft YaHei UI', 10))
+        # Inherit the application's font family. Keep sizes and weights in QSS.
         owner.setStyleSheet(CHAT_STYLE)
         outer = QVBoxLayout(owner)
         outer.setContentsMargins(0, 0, 0, 0)

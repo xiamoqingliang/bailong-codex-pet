@@ -136,6 +136,58 @@ class ReaderTests(unittest.TestCase):
         messages = self.reader.read(['thread-1'])['threads']['thread-1']['turns'][0]['messages']
         self.assertEqual(messages[1]['text'], '更新后的进展')
 
+    def test_changed_turn_only_and_deletions_invalidate_the_correct_batch(self):
+        for n in range(3):
+            self.fixture.turn(f't{n}', ordinal=n)
+            self.fixture.agent(f'a{n}',f'reply-{n}',n,turn=f't{n}')
+        def read():
+            return self.reader.read(['thread-1'])['threads']['thread-1']
+        first = read()
+        with patch.object(self.reader, '_read_turns', wraps=self.reader._read_turns) as projection:
+            self.assertEqual(first['historyRevision'],read()['historyRevision'])
+            projection.assert_not_called()
+            self.fixture.agent('a1','new',1,turn='t1',revision=7)
+            updated = read()
+            self.assertNotEqual(updated['historyRevision'],first['historyRevision'])
+            self.assertEqual([row['turn_id'] for row in projection.call_args.args[2]],['t1'])
+            self.assertIs(updated['turns'][0],first['turns'][0])
+            self.assertEqual(updated['turns'][1]['result'],'new')
+            self.fixture.write(self.fixture.history, "DELETE FROM thread_items WHERE item_id='a1'")
+            emptied = read()
+            self.assertFalse(emptied['turns'][1]['messages'])
+            self.assertEqual(emptied['turns'][1]['result'],'')
+            projection.reset_mock()
+            self.fixture.write(self.fixture.history, "DELETE FROM thread_turns WHERE turn_id='t0'")
+            reduced = read()
+            self.assertEqual([t['codexTurnId'] for t in reduced['turns']],['t1','t2'])
+            self.assertNotEqual(emptied['historyRevision'],reduced['historyRevision'])
+            projection.assert_not_called()
+
+    def test_large_initial_load_is_split_into_bounded_queries(self):
+        db = sqlite3.connect(self.fixture.history)
+        try:
+            db.executemany("INSERT INTO thread_turns VALUES('thread-1',?,'completed',NULL,1,2,?)",
+                           [(f't{n}', n) for n in range(1001)])
+            db.commit()
+        finally:
+            db.close()
+        with patch.object(self.reader, '_read_turns', wraps=self.reader._read_turns) as projection:
+            data = self.reader.read(['thread-1'])
+        self.assertEqual(len(data['threads']['thread-1']['turns']),1001)
+        self.assertEqual([len(call.args[2]) for call in projection.call_args_list],[400,400,201])
+
+    def test_malformed_update_does_not_poison_current_segment_cache(self):
+        self.fixture.turn()
+        self.fixture.agent('a1','old',1)
+        first = self.reader.read(['thread-1'])['threads']['thread-1']
+        self.fixture.write(self.fixture.history,"UPDATE thread_items SET item_json='{',updated_at_ordinal=3")
+        partial = self.reader.read(['thread-1'])['threads']['thread-1']
+        self.assertTrue(partial['historyIncomplete'])
+        self.fixture.agent('a1','corrected',1,revision=3)
+        restored = self.reader.read(['thread-1'])['threads']['thread-1']
+        self.assertEqual(restored['turns'][0]['result'],'corrected')
+        self.assertEqual(first['turns'][0]['result'],'old')
+
     def test_reindex_replacing_an_item_with_the_same_ordinals_invalidates_cache(self):
         self.fixture.turn()
         self.fixture.agent('first', '旧回复', 1)
@@ -486,6 +538,9 @@ class ControllerTests(unittest.TestCase):
         self.pet = self.Pet()
         self.controller = self.Controller(self.pet, directory=directory)
         self.controller.conversation_sync.reader = ConversationReader(self.fixture.root)
+        # Rendering tests observe an open history. Hidden rendering has its
+        # own regression test with the initial document captured separately.
+        self.controller.window.show()
         self.addCleanup(self.dispose)
 
     def dispose(self):
@@ -517,6 +572,58 @@ class ControllerTests(unittest.TestCase):
         backups = list((controller.store.directory / 'backups').glob('*.json'))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), self.raw)
+
+    def test_hidden_history_keeps_data_current_and_refreshes_on_reopen(self):
+        controller = self.controller
+        controller.window.hide()
+        view = controller.window.view
+        before = view.toPlainText()
+        with patch.object(view,'setHtml',wraps=view.setHtml) as render:
+            self.refresh()
+            self.fixture.agent('a1','hidden update',2,revision=3)
+            self.refresh()
+            self.assertEqual(controller.active['turns'][0]['result'],'hidden update')
+            self.assertEqual(view.toPlainText(),before)
+            render.assert_not_called()
+        controller.open_history()
+        self.app.processEvents()
+        self.assertIn('hidden update',view.toPlainText())
+        self.assertEqual(controller.window.list.count(),1)
+
+    def test_hidden_archive_revokes_input_immediately_and_clears_view_on_show(self):
+        controller = self.controller
+        self.refresh()
+        controller.window.hide()
+        self.fixture.write(self.fixture.state, 'UPDATE threads SET archived=1')
+        self.refresh()
+        self.assertIsNone(controller.active)
+        controller.submit('not to be sent')
+        self.assertIsNone(controller.worker)
+        controller.window.show()
+        self.app.processEvents()
+        self.assertEqual(controller.window.list.count(),0)
+        self.assertNotIn('第一个回复',controller.window.view.toPlainText())
+
+    def test_final_stream_reconcile_and_metadata_updates_are_not_skipped(self):
+        self.refresh()
+        controller = self.controller
+        with patch('conversation_sync.merge_thread', wraps=merge_thread) as merge:
+            self.refresh()
+            merge.assert_not_called()
+            controller.running_chat=controller.active
+            live = controller.running_turn = controller.active['turns'][0]
+            self.refresh()
+            self.assertIs(live,controller.active['turns'][0])
+            merge.assert_called_once()
+            merge.reset_mock()
+            controller.running_chat = controller.running_turn = None
+            live['status']='running'
+            self.refresh()
+            merge.assert_called_once()
+            self.assertEqual(live['status'],'completed')
+            self.fixture.write(self.fixture.state,"UPDATE threads SET name='revised title'")
+            self.refresh()
+            self.assertIn('revised title',controller.active['title'])
 
     def test_delete_removes_list_entry_without_losing_cache_or_sending_to_another_chat(self):
         self.refresh()
@@ -573,6 +680,30 @@ class ControllerTests(unittest.TestCase):
         self.fixture.agent('a2', '新的回复', 4)
         self.refresh()
         self.assertEqual(bar.value(), 30)
+
+    def test_plain_stream_append_keeps_document_and_escapes_markup(self):
+        self.fixture.turn('turn-2',ordinal=2)
+        self.fixture.agent('a2', '最后一段', 3, turn='turn-2')
+        self.refresh()
+        controller = self.controller
+        view = controller.window.view
+        with patch.object(view,'setHtml',wraps=view.setHtml) as reset:
+            self.fixture.agent('a2', '最后一段 <b>新内容</b> & 🐉', 3, turn='turn-2', revision=4)
+            self.refresh()
+            self.assertIn('最后一段 <b>新内容</b> & 🐉', view.toPlainText())
+            reset.assert_not_called()
+            self.fixture.agent('a2','最后一段 <b>新内容</b> & 🐉\n第二行',3,turn='turn-2',revision=5)
+            self.refresh()
+            reset.assert_called_once()
+            self.assertIn('第二行', view.toPlainText())
+
+    def test_appending_new_message_does_not_insert_html_as_text(self):
+        self.refresh()
+        view = self.controller.window.view
+        self.fixture.agent('a2', '下一段', 3)
+        self.refresh()
+        self.assertEqual(view.toPlainText().count('下一段'),1)
+        self.assertNotIn('<h3',view.toPlainText())
 
     def test_every_history_open_starts_at_latest_after_reading_old_content(self):
         self.fixture.agent('a1', '历史中的较长回复\n' * 160, 2)
