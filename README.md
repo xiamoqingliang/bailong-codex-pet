@@ -4,18 +4,24 @@
 
 ![白龙桌宠 Codex 完整适配版宣传图](docs/images/v051-promo.png)
 
-基于 [jingh12312-rgb / bailong-desktop-pet](https://github.com/jingh12312-rgb/bailong-desktop-pet) **v0.5.1** 制作，适配版本为 **v0.5.1.3**。已获原作者同意以 fork 形式免费发布，不用于商业用途，非 OpenAI 官方产品。
+基于 [jingh12312-rgb / bailong-desktop-pet](https://github.com/jingh12312-rgb/bailong-desktop-pet) **v0.5.1** 制作，适配版本为 **v0.5.1.4**。已获原作者同意以 fork 形式免费发布，不用于商业用途，非 OpenAI 官方产品。
 
 ## 下载
 
-当前版本：**v0.5.1.3**。面向 Windows 10/11 x64 与 Codex 桌面版，完整安装包约 **298 MiB**。
+当前版本：**v0.5.1.4**。面向 Windows 10/11 x64 与 Codex 桌面版，完整安装包约 **298 MiB**。
 
 | 文件 | 下载 |
 | --- | --- |
-| 完整安装包 | [下载 Windows x64 完整版](https://github.com/xiamoqingliang/bailong-codex-pet/releases/download/v0.5.1.3/Bailong-Codex-v051-0.5.1.3-windows-x64.zip) |
-| SHA-256 校验文件 | [下载 SHA256SUMS.txt](https://github.com/xiamoqingliang/bailong-codex-pet/releases/download/v0.5.1.3/SHA256SUMS.txt) |
+| 完整安装包 | [下载 Windows x64 完整版](https://github.com/xiamoqingliang/bailong-codex-pet/releases/download/v0.5.1.4/Bailong-Codex-v051-0.5.1.4-windows-x64.zip) |
+| SHA-256 校验文件 | [下载 SHA256SUMS.txt](https://github.com/xiamoqingliang/bailong-codex-pet/releases/download/v0.5.1.4/SHA256SUMS.txt) |
 
 完整解压后提供 **一键安装到Codex.cmd** 与 **一键卸载白龙.cmd**，无需另装 Python。日常使用下载完整安装包即可；GitHub 自动生成的 Source code 是源码。
+
+## 本版更新
+
+启动时只加载两段待机、拖拽和落地动画，另外 31 段按需解码。保留原有 35 段动画、4,426 帧画面与透明效果。切换到非常驻动作时，白龙会保持上一帧的姿态，等新画面就绪后从头播放。
+
+任务卡新增本机其他 Codex 客户端的根任务。聊天历史同步减少了重复复制，收起文件对比后会释放编辑器。另修复了聊天切换目录、停止结果误报、额度超时和窗口遮挡等问题。[查看完整更新与测试结果](https://github.com/xiamoqingliang/bailong-codex-pet/releases/tag/v0.5.1.4)
 
 ## 与原版 v0.5.1 的区别
 
@@ -43,7 +49,7 @@
 
 ### 跨项目任务卡与消息提醒
 
-同时展示本机多个项目／聊天的任务状态，使用错层叠放的卡片呈现标题和状态，点击可返回对应 Codex 聊天。任务进展和完成结果通过独立消息提示送到白龙身边，任务动作保留原作者同步逻辑。
+任务卡可以同时显示桌面端和本机其他 Codex 客户端写入本地索引的根任务。卡片按状态排列，点击可尝试返回对应 Codex 聊天。任务进展和完成结果通过独立消息提示送到白龙身边，任务动作保留原作者同步逻辑。
 
 ![跨项目任务卡与任务进展消息提示](docs/images/v051-task-notice.png)
 
@@ -104,7 +110,7 @@
 3. 双击 **一键安装到Codex.cmd**，按安装结果提示操作。
 4. 若列表尚未更新，在“设置 → Mini 与虚拟宠物”中点击“刷新”，选择“白龙完整版”并允许显示。
 
-首次启动需要预加载动画，请保留整个解压目录与 `data` 文件夹。若已有旧助手运行，安装器会等待正常关闭 Codex 后接管，不强制中断当前任务。同一时间只运行一个完整版；移动目录后重新运行安装入口。
+动画会在使用时继续读取，请保留整个解压目录与 `data` 文件夹。若已有旧助手运行，安装器会等待正常关闭 Codex 后接管，不强制中断当前任务。同一时间只运行一个完整版；移动目录后重新运行安装入口。
 
 ## 卸载
 

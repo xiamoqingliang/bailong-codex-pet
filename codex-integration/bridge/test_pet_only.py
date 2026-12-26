@@ -189,6 +189,16 @@ class PetOnlyTests(unittest.TestCase):
         self.assertTrue(pet.settings_panel.isVisible())
         menu.deleteLater()
 
+    def test_stable_undocked_timer_does_not_relayout_controls(self):
+        from PySide6.QtGui import QCursor
+        pet = self.pet
+        pet.dock_controls.refresh()
+        with patch.object(QCursor, 'pos') as pos, patch.object(pet.toolbar, 'sync_visibility') as sync:
+            for _ in range(10):
+                self.assertFalse(pet.dock_controls.refresh())
+        pos.assert_not_called()
+        sync.assert_not_called()
+
     def test_hover_task_updates_speech_and_automatic_notices_cannot_reveal_panels(self):
         from PySide6.QtGui import QCursor
         pet = self.pet

@@ -1,5 +1,7 @@
 """Corner and multi-monitor placement regressions from user screenshots."""
 import unittest
+from unittest.mock import patch
+import companion_layout
 from companion_layout import place_window, place_vertical_window, vertical_group_layout, intersects
 from companion_layout import is_task_notification, place_side_window
 from types import SimpleNamespace
@@ -143,3 +145,92 @@ class PlacementTests(unittest.TestCase):
 
     def test_impossible_window_is_reported_instead_of_covering_character(self):
         self.assertIsNone(place_window((300, 300), (0, 0, 300, 300), (0, 0, 300, 300)))
+
+
+class QtLayoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from bridge_loader import load_original_module
+        original = load_original_module()
+        cls.app = original.QApplication.instance() or original.QApplication(['layout-test', '-platform', 'offscreen'])
+
+    def setUp(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtWidgets import QWidget, QVBoxLayout, QLabel
+        self.pet = QWidget(None, Qt.WindowType.FramelessWindowHint)
+        self.pet.setGeometry(300, 260, 160, 160)
+        self.bubble = QWidget(None, Qt.WindowType.FramelessWindowHint)
+        self.bubble.base_width, self.bubble.scale_percent = 256, 100
+        self.bubble.layout = QVBoxLayout(self.bubble)
+        self.label = QLabel('first')
+        self.bubble.layout.addWidget(self.label)
+        companion_layout.observe_speech_layout(self.pet, self.bubble)
+
+    def tearDown(self):
+        self.pet.exit_reason = 'test-end'
+        self.bubble.hide()
+        self.bubble.deleteLater()
+        self.pet.deleteLater()
+        self.app.processEvents()
+
+    def assert_settled(self):
+        # Let queued layout requests and zero-delay refreshes finish first.
+        for _ in range(10):
+            self.app.processEvents()
+        with patch.object(companion_layout, 'layout_companions', wraps=companion_layout.layout_companions) as refresh:
+            for _ in range(20):
+                self.app.processEvents()
+            refresh.assert_not_called()
+
+    def test_fixed_speech_stops_reflowing_after_show(self):
+        self.pet.bubble = self.bubble
+        self.bubble.fixed_message_size = (256, 52)
+        self.bubble.show()
+        self.assert_settled()
+        self.assertEqual((self.bubble.width(), self.bubble.height()), (256, 52))
+        self.assertEqual(self.bubble.y() + self.bubble.height() + 8, self.pet.y())
+
+    def test_notice_reflows_on_content_change_then_stops(self):
+        self.pet.notification_bubble = self.bubble
+        self.bubble.show()
+        self.assert_settled()
+        before = self.bubble.geometry()
+        self.label.setText('first\nsecond\nthird')
+        self.assert_settled()
+        self.assertGreater(self.bubble.height(), before.height())
+        self.assertLess(self.bubble.y(), before.y())
+        self.label.setText('first')
+        self.assert_settled()
+        self.assertEqual(self.bubble.geometry(), before)
+
+    def test_composer_follows_a_drag_across_a_short_negative_monitor(self):
+        from PySide6.QtCore import QRect, Qt
+        from PySide6.QtWidgets import QWidget
+        area = QRect(-1280, 0, 1280, 680)
+        screen = SimpleNamespace(availableGeometry=lambda: area, name=lambda: 'left', devicePixelRatio=lambda: 1)
+        flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
+        composer = QWidget(self.pet, flags)
+        composer.setFixedSize(360, 232)
+        self.pet.chat = SimpleNamespace(enabled=True, composer=composer)
+        self.pet.toolbar = QWidget(self.pet, flags)
+        self.pet.toolbar.setFixedSize(280, 46)
+        with patch.object(self.pet, 'screen', return_value=screen):
+            # Below, beside, then above the pet when dragged to the bottom.
+            for y, expected in ((80, (-820, 344)), (200, (-504, 212)), (424, (-820, 184))):
+                self.pet.setGeometry(-768, y, 256, 256)
+                companion_layout.layout_companions(self.pet)
+                self.assertEqual((composer.x(), composer.y()), expected)
+                self.assertTrue(area.contains(composer.geometry()))
+                self.assertFalse(composer.geometry().intersects(self.pet.geometry()))
+                self.assertFalse(composer.geometry().intersects(self.pet.toolbar.geometry()))
+
+            # At 50%, the wider controls protrude into the side placement.
+            area.setHeight(560)
+            self.pet.setGeometry(-704, 216, 128, 128)
+            self.pet.activity_cards = QWidget(self.pet, flags)
+            self.pet.activity_cards.setFixedSize(320, 126)
+            self.pet.activity_cards.sessions = [{}]
+            companion_layout.layout_companions(self.pet)
+            self.assertTrue(area.contains(composer.geometry()))
+            for widget in (self.pet, self.pet.toolbar, self.pet.activity_cards):
+                self.assertFalse(composer.geometry().intersects(widget.geometry()))

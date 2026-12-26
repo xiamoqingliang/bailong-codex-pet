@@ -8,18 +8,15 @@ import shutil
 import sys
 import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from compact_install import REQUIRED_BRIDGE_FILES
 from package_commands import uninstall_command
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = '0.5.1.3'
+VERSION = '0.5.1.4'
 NAME = 'Bailong-Codex-v051'
-BRIDGE_FILES = '''bridge_loader.py bridge_pet.py pet_lifecycle.py bridge_policy.py
-bridge_supervisor.py bailong_toolbar.py bailong_theme.py bailong_settings.py
-dock_controls.py v051_behavior.py companion_layout.py window_policy.py ui_motion.py quota_panel.py activity_cards.py activity_runtime.py activity_source.py
-activity_ui_hints.ps1 codex_observer.ps1 native_mini_control.ps1 native_menu_shield.cs
-native_overlay_mask.py native_visibility.py desktop_ipc.py desktop_chat_adapter.py
-desktop_chat_link.py desktop_chat_window.py desktop_chat_window.ps1
-conversation_sync.py chat_ui_style.py file_diff.py detached_launcher.py asset_source.py'''.split()
+# The installer is standalone. Share its dependency list, generating a clean
+# release configuration instead of copying this machine's selected avatar IDs.
+BRIDGE_FILES = [name for name in REQUIRED_BRIDGE_FILES if name != 'bridge-config.json']
 README_FILE = ROOT / 'docs/发行版README.md'
 README = (README_FILE if README_FILE.is_file() else ROOT / 'README.md').read_text(encoding='utf-8')
 
@@ -135,7 +132,8 @@ def source_package(output):
         for path in sorted((ROOT / directory).rglob('*')):
             if path.is_file() and '__pycache__' not in path.parts:
                 copy_file(path, folder / path.relative_to(ROOT))
-    for filename in ('install.py', 'uninstall.ps1', 'ASSETS.md', 'BUILD_INFO.json', 'VERSION.txt', 'RELEASE_NOTES.md'):
+    copy_file(ROOT / 'packaging/uninstall_pet.ps1', folder / 'uninstall.ps1')
+    for filename in ('install.py', 'ASSETS.md', 'BUILD_INFO.json', 'VERSION.txt', 'RELEASE_NOTES.md'):
         copy_file(ROOT / filename, folder / filename)
     write_json(folder / 'codex-integration/bridge/bridge-config.json', release_config())
     (folder / 'README.md').write_text(f'''# 白龙 v{VERSION} 项目源码与维护工具

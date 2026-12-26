@@ -1,11 +1,13 @@
 """Read-only metadata projection tests using synthetic SQLite indexes only."""
 from pathlib import Path
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import activity_source as source
 
@@ -19,7 +21,7 @@ class ActivitySourceTests(unittest.TestCase):
         self.state = sqlite3.connect(self.state_path)
         self.state.executescript('''
             CREATE TABLE threads(id TEXT PRIMARY KEY, name TEXT, archived INTEGER,
-                originator TEXT, project_id TEXT, updated_at_ms INTEGER,
+                originator TEXT, source TEXT, project_id TEXT, updated_at_ms INTEGER,
                 title TEXT, first_user_message TEXT, preview TEXT, cwd TEXT);
             CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT, metadata TEXT);
             CREATE TABLE thread_spawn_edges(parent_thread_id TEXT, child_thread_id TEXT, status TEXT);
@@ -40,14 +42,16 @@ class ActivitySourceTests(unittest.TestCase):
         self.history.close()
         self.temporary.cleanup()
 
-    def thread(self, thread_id, name='Task', archived=0, originator='Codex Desktop', updated=1990):
-        self.state.execute('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?)',
-                           (thread_id, name, archived, originator, 'p1', updated * 1000,
+    def thread(self, thread_id, name='Task', archived=0, originator='Codex Desktop', updated=1990,
+               session_source='vscode'):
+        self.state.execute('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                           (thread_id, name, archived, originator, session_source, 'p1', updated * 1000,
                             'PRIVATE PROMPT FALLBACK', 'PRIVATE USER MESSAGE', 'PRIVATE PREVIEW', 'PRIVATE PATH'))
 
-    def turn(self, thread_id, turn_id='turn-1', ordinal=1, status='inProgress', started=1900, completed=None):
+    def turn(self, thread_id, turn_id='turn-1', ordinal=1, status='inProgress',
+             started=1900, completed=None, root_turn_id=None):
         self.history.execute('INSERT INTO thread_turns VALUES(?,?,?,?,?,?,?,?,?)',
-                             (thread_id, turn_id, ordinal, status, started, completed, 1234, None,
+                             (thread_id, turn_id, ordinal, status, started, completed, 1234, root_turn_id,
                               'PRIVATE ERROR PAYLOAD'))
 
     def receipt(self, thread_id, unread=None, published='turn-1'):
@@ -58,16 +62,58 @@ class ActivitySourceTests(unittest.TestCase):
         self.history.commit()
         return source.snapshot(self.home, now=2000, app_started_at=1800, **kwargs)
 
-    def test_root_child_orphan_archived_and_non_desktop_filter(self):
-        for thread_id in ('root', 'child', 'archived', 'cli'):
-            self.thread(thread_id, archived=int(thread_id == 'archived'),
-                        originator='CLI' if thread_id == 'cli' else 'Codex Desktop')
+    def test_custom_codex_home_is_used_unless_explicitly_overridden(self):
+        self.thread('custom')
+        self.turn('custom')
+        self.state.commit()
+        self.history.commit()
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.home)}):
+            self.assertEqual(source.snapshot(now=2000)['sessions'][0]['thread_id'], 'custom')
+            self.assertFalse(source.snapshot(self.home / 'missing-home', now=2000)['available'])
+
+    def test_batched_unread_lookup_respects_thread_and_ordinal(self):
+        for index in range(source.MAX_ROOTS):
+            key = f'root-{index}'
+            self.thread(key)
+            self.turn(key, 'first', 1, 'completed', completed=1910)
+            self.turn(key, 'last', 3, 'completed', completed=1990)
+            self.receipt(key, 'first' if index % 2 else 'unknown', 'last')
+        result = self.snapshot()
+        self.assertEqual(len(result['sessions']), source.MAX_ROOTS)
+        for item in result['sessions']:
+            index = int(item['thread_id'].split('-')[-1])
+            self.assertIs(item['unread'], True if index % 2 else None)
+            self.assertEqual(item['turn_id'], 'last')
+
+    def test_roots_from_other_clients_are_included_without_internal_threads(self):
+        roots = {
+            'desktop': {},
+            'cli': {'originator': 'codex-tui', 'session_source': 'cli'},
+            'exec': {'originator': 'codex_exec', 'session_source': 'exec'},
+            'mcp': {'originator': 'codex_mcp'},
+            'other-app': {'originator': None, 'session_source': '{"custom":"test"}'},
+            'archived': {'originator': 'codex-tui', 'archived': 1},
+            'linked-child': {'originator': 'codex-tui'},
+            'orphaned-child': {'session_source': '{"subagent":{"thread_spawn":{}}}'},
+            'internal': {'session_source': '{"internal":"fixture"}'},
+        }
+        for thread_id, fields in roots.items():
+            self.thread(thread_id, **fields)
             self.turn(thread_id)
-        self.state.execute("INSERT INTO thread_spawn_edges VALUES('root','child','completed')")
-        self.turn('orphan')
+        self.state.execute("INSERT INTO thread_spawn_edges VALUES('cli','linked-child','open')")
+        self.turn('missing-thread')
         result = self.snapshot()
         self.assertTrue(result['available'], result)
-        self.assertEqual([row['thread_id'] for row in result['sessions']], ['root'])
+        self.assertEqual({item['thread_id']: item['external'] for item in result['sessions']},
+                         {'desktop': False, 'cli': True, 'exec': True, 'mcp': True, 'other-app': True})
+
+    def test_external_running_turn_can_precede_the_desktop_process(self):
+        self.thread('mcp', originator='codex_mcp')
+        self.turn('mcp', started=1700)
+        item = self.snapshot()['sessions'][0]
+        self.assertEqual(item['state'], 'running')
+        self.assertTrue(item['initial_visible'])
+        self.assertEqual(item['routeUri'], 'codex://threads/mcp')
 
     def test_latest_ordinal_wins_not_latest_timestamp(self):
         self.thread('root')
@@ -132,6 +178,56 @@ class ActivitySourceTests(unittest.TestCase):
         item = self.snapshot()['sessions'][0]
         self.assertEqual(item['state'], 'idle')
         self.assertFalse(item['initial_visible'])
+
+    def test_linked_active_turn_restores_the_root_card_until_the_last_child_finishes(self):
+        self.thread('root', name='示例主任务')
+        self.turn('root', status='interrupted', started=1850, completed=1860)
+        for child in ('child-1', 'child-2'):
+            self.thread(child)
+            self.state.execute("INSERT INTO thread_spawn_edges VALUES('root', ?, 'open')", (child,))
+            self.turn(child, turn_id=child + '-turn', root_turn_id='new-root-turn')
+        for child in ('child-1', 'child-2'):
+            rows = self.snapshot()['sessions']
+            self.assertEqual(len(rows), 1)
+            item = rows[0]
+            self.assertEqual(item['thread_id'], 'root')
+            self.assertEqual(item['turn_id'], 'turn-1')
+            self.assertEqual(item['routeUri'], 'codex://threads/root')
+            self.assertEqual(item['state'], 'running')
+            self.assertEqual(item['activity_token'], 'linked-turn:new-root-turn')
+            self.history.execute("UPDATE thread_turns SET status='completed', completed_at=1950 WHERE thread_id=?",
+                                 (child,))
+        item = self.snapshot()['sessions'][0]
+        self.assertEqual(item['state'], 'idle')
+        self.assertNotIn('activity_token', item)
+
+    def test_stale_ended_or_unrelated_child_turns_do_not_restore_the_parent(self):
+        self.thread('root')
+        self.turn('root', turn_id='historical', status='completed', started=1850, completed=1860)
+        self.turn('root', ordinal=2, status='interrupted', started=1870, completed=1880)
+        invalid_children = [
+            ('stale', {'updated': 1399}, {}),
+            ('before-host', {}, {'started': 1799}),
+            ('before-root-ended', {}, {'started': 1879}),
+            ('archived', {'archived': 1}, {}),
+            ('outside-desktop', {'originator': 'CLI'}, {}),
+            ('current-root-already-ended', {}, {'root_turn_id': 'turn-1'}),
+            ('older-root-already-ended', {}, {'root_turn_id': 'historical'}),
+            ('turn-has-ended', {}, {'completed': 1950}),
+            ('root-turn-unknown', {}, {'root_turn_id': None}),
+            ('independent-turn', {}, {'root_turn_id': 'child-turn'}),
+        ]
+        for child, thread_fields, turn_fields in invalid_children:
+            self.thread(child, **thread_fields)
+            self.state.execute("INSERT INTO thread_spawn_edges VALUES('root', ?, 'open')", (child,))
+            fields = {'root_turn_id': 'new-root-turn', **turn_fields}
+            self.turn(child, turn_id='child-turn', **fields)
+        self.thread('child-ended')
+        self.state.execute("INSERT INTO thread_spawn_edges VALUES('root', 'child-ended', 'open')")
+        self.turn('child-ended', turn_id='child-turn', root_turn_id='new-root-turn')
+        self.turn('child-ended', turn_id='latest-child-turn', ordinal=2, status='completed', completed=1950)
+        rows = self.snapshot()['sessions']
+        self.assertEqual([(row['thread_id'], row['state']) for row in rows], [('root', 'idle')])
 
     def test_limit_and_timestamp_units(self):
         for i in range(3):

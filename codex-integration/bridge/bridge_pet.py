@@ -54,6 +54,19 @@ def save_status(value):
     write_json(STATUS_FILE, {"stage": _STARTUP_STAGE, **value})
 
 
+def read_layout_position(path):
+    """Ignore damaged saved layouts, including values QPoint cannot represent."""
+    try:
+        layout = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    position = layout.get("position") if isinstance(layout, dict) else None
+    if (isinstance(position, list) and len(position) == 2
+            and all(type(number) is int and -(2**31) <= number < 2**31 for number in position)):
+        return position
+    return None
+
+
 def force_shutdown_exit(reason, host_pid):
     """Retire this worker after its cleanup budget, preserving why it closed."""
     try:
@@ -223,7 +236,9 @@ def main():
             if starting_host_birth is None:
                 starting_host_birth = birth
 
-    class LinkedPet(PetLifecycle, V051Behavior, original.Pet):
+    from animation_stream import StreamedAnimations
+
+    class LinkedPet(PetLifecycle, V051Behavior, StreamedAnimations, original.Pet):
         toolbar = None
         activity_driver = None
         loading = True
@@ -236,12 +251,13 @@ def main():
             super().__init__()
 
         def _request_native_visibility(self, visible, state):
-            request_visibility(DIRECTORY, visible, state)
+            return request_visibility(DIRECTORY, visible, state)
 
         def _native_can_show(self, state):
             return full_mode_visible(state) and mask_ready(DIRECTORY, state)
 
         def _publish_closing(self):
+            self.cancel_decode()
             save_status({"pid": os.getpid(), "phase": "closing", "updatedAt": time.time(),
                          "exitReason": self.exit_reason, "exitHostPid": self.exit_host_pid,
                          "visible": False, "toolbarVisible": False, "trayVisible": False})
@@ -274,8 +290,7 @@ def main():
         widget.host_app_started_at = starting_host_birth
     except LoadingCancelled as cancelled:
         # Construction has not entered app.exec(). Retire its loading dialog
-        # and any partially prepared tray, instead of decoding all 2529 frames
-        # after the host has already closed.
+        # and any partially prepared tray as soon as the host closes.
         for window in app.topLevelWidgets():
             window.hide()
             tray = getattr(window, "tray", None)
@@ -296,14 +311,9 @@ def main():
                                               is_popup_open=lambda: bool(original.QApplication.activePopupWidget()))
     widget.activity_driver = activity_driver
     activity_runtime = ActivityRuntime(original, widget, activity_cards, activity_driver)
-    loaded = {Path(key).name: len(frames) for key, frames in widget.pinned_frames.items()}
-    try:
-        position = json.loads(LAYOUT_FILE.read_text(encoding="utf-8")).get("position")
-        if (isinstance(position, list) and len(position) == 2
-                and all(type(number) is int for number in position)):
-            widget.move(widget.constrained_position(original.QPoint(*position)))
-    except (OSError, ValueError):
-        pass
+    position = read_layout_position(LAYOUT_FILE)
+    if position is not None:
+        widget.move(widget.constrained_position(original.QPoint(*position)))
 
     class FollowSelection:
         def __init__(self):
@@ -340,7 +350,7 @@ def main():
                     toolbar.set_active(False)
                     if not widget.manual_hidden:
                         widget.apply_native_hidden(True)
-                elif self.last_active is not True or show_request:
+                elif self.last_active is not True or show_request or widget.manual_hidden:
                     widget.apply_native_hidden(False)
                 widget.dock_controls.refresh()
                 toolbar.sync_visibility(active)
@@ -379,8 +389,7 @@ def main():
                         "toolbarVisible": toolbar.isVisible(), "toolbarWindowId": int(toolbar.winId()),
                         "toolbarPosition": [toolbar.x(), toolbar.y()],
                         "toolbarSize": [toolbar.width(), toolbar.height()],
-                        "loadedAnimations": len(loaded), "loadedFrames": sum(loaded.values()),
-                        "framesByAnimation": loaded, "interactionVariants": len(widget.variants),
+                        **widget.animation_status(), "interactionVariants": len(widget.variants),
                         "originalEngine": True, "nativeMiniGeometryModified": False,
                         "chatBusy": bool(getattr(getattr(widget, 'chat', None), 'busy', False)),
                         "chatTransport": "codex-desktop-owner-stream",
@@ -431,9 +440,12 @@ def main():
     follower.update()
     # A host can close while the original constructor preloads animations.
     # exit() before exec() has no effect; do not enter a new loop after cleanup.
-    result = 0 if widget.exit_reason is not None else app.exec()
-    activity_runtime.close()
-    server.close()
+    try:
+        result = 0 if widget.exit_reason is not None else app.exec()
+    finally:
+        widget.close_decoder()
+        activity_runtime.close()
+        server.close()
     save_status({"pid": os.getpid(), "phase": "stopped", "updatedAt": time.time(),
                  "exitReason": widget.exit_reason or "user", "exitHostPid": widget.exit_host_pid or widget.host_pid})
     widget._exit_watchdog.cancel()

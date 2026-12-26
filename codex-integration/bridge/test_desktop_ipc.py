@@ -86,6 +86,20 @@ class ClientTests(unittest.TestCase):
         self.assertIsNone(self.client.discover_owner("thread-a"))
         self.assertEqual(len(self.pipe.sent), 2)
 
+    def test_explicit_reconnect_after_disconnect_drops_old_error_and_owner(self):
+        self.client.subscribe("thread-a", "desktop-owner")
+        self.pipe.incoming.append({"type": "broadcast", "method": "client-status-changed",
+                                   "params": {"clientId": "desktop-owner", "status": "disconnected"}})
+        with self.assertRaises(DesktopUnavailable):
+            self.client.next_change("thread-a")
+        self.client.close()
+        self.client.connect()
+        self.assertTrue(self.client.connected)
+        self.assertFalse(self.client.owners)
+        sent = self.pipe.sent[-1]
+        self.assertEqual((sent["method"], sent["sourceClientId"]), ("initialize", "initializing-client"))
+        self.assertFalse(any(message.get("method") == "thread-follower-start-turn" for message in self.pipe.sent))
+
     def test_subscription_is_targeted_and_only_its_owner_changes_survive(self):
         self.client.subscribe("thread-a", "desktop-owner")
         following = self.pipe.sent[-1]

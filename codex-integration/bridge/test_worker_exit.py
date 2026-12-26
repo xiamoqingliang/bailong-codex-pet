@@ -122,6 +122,25 @@ class WorkerRestartTests(unittest.TestCase):
         policy.observe(NEW)
         self.assertTrue(policy.should_launch(101))
 
+    def test_singleton_conflict_has_bounded_retries_and_respects_hide_and_quit(self):
+        policy = WorkerPolicy()
+        policy.observe(OLD)
+        for now in (0, 30, 60, 90):
+            self.assertTrue(policy.should_launch(now))
+            policy.exited(0, now, policy.started(), exit_reason="existing-pet")
+            self.assertFalse(policy.manual_suppressed)
+            self.assertFalse(policy.should_launch(now + 29.99))
+        self.assertFalse(policy.should_launch(1000))
+        policy.observe(NEW)
+        policy.exited(0, 1000, policy.started(), exit_reason="existing-pet")
+        policy.observe(None)
+        self.assertFalse(policy.should_launch(1030))
+        policy.observe(NEW)
+        self.assertTrue(policy.should_launch(1031))
+        policy.exited(0, 1032, policy.started(), exit_reason="user", exit_host_pid=NEW.pid)
+        self.assertFalse(policy.should_launch(2000))
+        self.assertTrue(policy.manual_suppressed)
+
     def test_unverified_zero_exit_never_hides_the_native_mini(self):
         for info in (WorkerExit("unknown"), WorkerExit("user", 111, False),
                      WorkerExit("user", None, True), WorkerExit("error", 111, True)):
@@ -157,6 +176,19 @@ class WorkerExitFileTests(unittest.TestCase):
         self.write(phase="running", exitReason="user")
         self.assertEqual(read_worker_exit(self.path, 222, 0, self.started, closing=True),
                          WorkerExit("unknown"))
+
+    def test_singleton_conflict_requires_fresh_matching_final_status_and_zero_exit(self):
+        data = {"pid": 222, "phase": "existing-pet", "stage": "singleton", "updatedAt": time.time()}
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        info = read_worker_exit(self.path, 222, 0, self.started)
+        self.assertEqual(info, WorkerExit("existing-pet", verified=True))
+        self.assertFalse(info.should_hide(OLD))
+        self.assertEqual(read_worker_exit(self.path, 222, 0, self.started, closing=True), WorkerExit("unknown"))
+        self.assertEqual(read_worker_exit(self.path, 223, 0, self.started), WorkerExit("unknown"))
+        self.assertEqual(read_worker_exit(self.path, 222, 1, self.started), WorkerExit("error"))
+        data["updatedAt"] = self.started - 1
+        self.path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(read_worker_exit(self.path, 222, 0, self.started), WorkerExit("unknown"))
 
     def test_stopped_status_is_closing_intent_while_python_threads_still_keep_process_alive(self):
         self.write(phase="stopped", exitReason="user")

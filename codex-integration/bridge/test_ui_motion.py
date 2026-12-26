@@ -401,6 +401,29 @@ class MotionTests(unittest.TestCase):
         self.assertFalse(second.isVisible())
         self.assertFalse(b.intent)
 
+    def test_notice_hidden_by_layout_during_show_can_close_and_reopen(self):
+        from PySide6.QtWidgets import QLabel, QVBoxLayout
+        from companion_layout import observe_speech_layout
+        widget, motion = self.panel('notice')
+        self.owner.notification_bubble = widget
+        widget.base_width, widget.scale_percent = 256, 100
+        widget.layout = QVBoxLayout(widget)
+        widget.layout.addWidget(QLabel('Task result'))
+        observe_speech_layout(self.owner, widget)
+        with patch('companion_layout.place_side_window', return_value=None):
+            widget.show()
+            motion.finish()
+            self.app.processEvents()
+            self.assertFalse(widget.isVisible())
+            self.assertFalse(motion.closing)
+            self.assertFalse(motion.intent)
+            self.assertFalse(motion.active())
+        widget.show()
+        motion.finish()
+        self.assertTrue(widget.isVisible())
+        self.assertEqual(widget.windowOpacity(), 1)
+        self.assertFalse(widget.testAttribute(self.Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+
     def test_external_hide_and_shutdown_cancel_all_motion(self):
         from PySide6.QtWidgets import QWidget
         widget, motion = self.panel('quota')

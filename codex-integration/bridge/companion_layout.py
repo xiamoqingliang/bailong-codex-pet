@@ -208,6 +208,8 @@ def layout_companions(pet, toolbar=None, cards=None):
         card_size = ((cards.width(), cards.height()) if cards is not None and
                      (bool(cards.sessions) or visible(cards)) else None)
         task_notification = is_task_notification(pet)
+        # Qt invalidates both bubble layouts on content or size changes.
+        # Forcing invalidation here would post another LayoutRequest to SpeechObserver.
         if visible(bubble):
             fixed_size = getattr(bubble, 'fixed_message_size', None)
             natural_width = round(getattr(bubble, 'base_width', 256) * getattr(bubble, 'scale_percent', 100) / 100)
@@ -225,7 +227,6 @@ def layout_companions(pet, toolbar=None, cards=None):
             elif room > 0:
                 bubble.setFixedWidth(min(natural_width, room))
             bubble.ensurePolished()
-            bubble.layout.invalidate()
             bubble.layout.activate()
             bubble.adjustSize()
             bubble.layout.activate()
@@ -241,13 +242,22 @@ def layout_companions(pet, toolbar=None, cards=None):
         chat = getattr(pet, 'chat', None)
         composer = getattr(chat, 'composer', None) if getattr(chat, 'enabled', False) else None
         if composer is not None:
+            composer_size = (composer.width(), composer.height())
             blocked = [(*points['bubble'], *bubble_size)] if points['bubble'] is not None else []
-            point = place_vertical_window((composer.width(), composer.height()), owner, bounds, blocked)
+            point = place_vertical_window(composer_size, owner, bounds, blocked)
             if point is not None:
-                move_window(composer, point, pet, 'composer')
                 points = vertical_group_layout(owner, bounds, bubble_size, toolbar_size, card_size,
                                                task_notification=task_notification,
-                                               obstacles=[(*point, composer.width(), composer.height())])
+                                               obstacles=[(*point, *composer_size)])
+            else:
+                # On short screens, clear the controls at their new drag targets.
+                for key, size in (('toolbar', toolbar_size), ('activity_cards', card_size)):
+                    if points[key] is not None:
+                        blocked.append((*points[key], *size))
+                point = (place_side_window(composer_size, owner, bounds, blocked, centered=True)
+                         or place_window(composer_size, owner, bounds, blocked))
+            if point is not None:
+                move_window(composer, point, pet, 'composer')
         for key, widget in (('bubble', bubble), ('toolbar', toolbar), ('activity_cards', cards)):
             if widget is None:
                 continue
@@ -264,7 +274,6 @@ def layout_companions(pet, toolbar=None, cards=None):
             room = max(owner[0] - bounds[0], bounds[0] + bounds[2] - owner[0] - owner[2]) - 8
             if room > 0:
                 notification.setFixedWidth(min(width, room))
-            notification.layout.invalidate()
             notification.layout.activate()
             notification.adjustSize()
             if notification.height() > area.height():

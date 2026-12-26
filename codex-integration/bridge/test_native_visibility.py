@@ -199,6 +199,27 @@ class NativeVisibilityTests(unittest.TestCase):
             self.controller.tick(replace(self.observation, overlay_open=False, requested_open=intent), 1)
         self.assertEqual(self.launched, [])
 
+    def test_first_known_open_intent_can_arrive_late_but_is_only_honored_once(self):
+        hidden = replace(self.observation, overlay_open=False, requested_open=None)
+        self.controller.tick(hidden, 1)
+        self.assertEqual(self.launched, [])
+        self.controller.tick(replace(hidden, requested_open=True), 2)
+        self.assertEqual(len(self.launched), 1)
+        self.assertIn("-OnlyWhenPersistedOpen", self.launched[0][0])
+        self.launched[0][1].result = 0
+        self.controller.tick(hidden, 3)
+        self.controller.tick(None, 6, source_failure="io")
+        self.controller.tick(replace(hidden, requested_open=True), 7)
+        self.assertEqual(len(self.launched), 1)
+
+    def test_late_persistent_open_does_not_override_explicit_hide(self):
+        hidden = replace(self.observation, overlay_open=False, requested_open=None)
+        self.controller.tick(hidden, 1)
+        self.request(False)
+        self.controller.tick(hidden, 2)
+        self.controller.tick(replace(hidden, requested_open=True), 3)
+        self.assertEqual(self.launched, [])
+
     def test_explicit_installation_shows_once_even_if_previous_native_intent_was_hidden(self):
         controller = visibility.NativeMiniController(
             self.base, mock.Mock(), launcher=self.controller.launcher,
@@ -283,6 +304,48 @@ class NativeVisibilityTests(unittest.TestCase):
         self.assertEqual(len(self.launched), 1)
         self.assertIsNone(self.controller.status()["desired"])
 
+    def test_interrupted_observer_does_not_repeat_startup_show(self):
+        hidden = replace(self.observation, overlay_open=False, app_started_at=100)
+        self.controller.tick(hidden, 1)
+        process = self.launched[0][1]
+        process.stdout = io.BytesIO(b'{"acted":false,"reason":"invoke-failed-or-uncertain"}')
+        process.result = 1
+        self.controller.tick(hidden, 2)
+        unknown = replace(hidden, selection_known=False, selected_avatar_id=None, native_pet_visible=None)
+        for now, reason in ((5, "io"), (6, "invalid"), (9, "unknown"), (10, "generation")):
+            with self.subTest(reason=reason):
+                if reason == "generation":
+                    self.controller.set_generation("new-observer")
+                elif reason == "unknown":
+                    self.controller.tick(unknown, now)
+                else:
+                    self.controller.tick(None, now, source_failure=reason)
+                self.assertFalse(self.mask.status()["masked"])
+                self.controller.tick(hidden, now + 0.1)
+                self.assertTrue(self.mask.status()["masked"])
+                self.assertEqual(len(self.launched), 1)
+                self.assertIsNone(self.controller.status()["desired"])
+        self.request(True, appStartedAt=100)
+        self.controller.tick(hidden, 11)
+        self.assertEqual(len(self.launched), 2)
+        self.assertNotIn("-OnlyWhenPersistedOpen", self.launched[-1][0])
+
+    def test_confirmed_reselection_and_new_host_can_show_after_interruption(self):
+        hidden = replace(self.observation, overlay_open=False, app_started_at=100)
+        self.controller.tick(hidden, 1)
+        self.controller.set_generation("restarted-observer")
+        self.assertTrue(self.launched[0][1].terminated)
+        self.controller.tick(hidden, 2)
+        self.assertEqual(len(self.launched), 1)
+        self.controller.tick(replace(hidden, full_selected=False, selected_avatar_id="other"), 3)
+        self.controller.tick(hidden, 4)
+        self.assertEqual(len(self.launched), 2)
+        self.assertIn("-OnlyWhenPersistedOpen", self.launched[-1][0])
+        self.controller.tick(None, 5, source_failure="stale")
+        self.controller.tick(replace(hidden, app_started_at=200, requested_open=False), 6)
+        self.assertEqual(len(self.launched), 3)
+        self.assertNotIn("-OnlyWhenPersistedOpen", self.launched[-1][0])
+
     def test_changed_host_or_selection_cancels_obsolete_helper(self):
         for change in ({"running": False}, {"pid": 102}, {"full_selected": False}):
             self.controller.tick(self.observation, 1)
@@ -291,6 +354,33 @@ class NativeVisibilityTests(unittest.TestCase):
             process = self.launched[-1][1]
             self.controller.tick(replace(self.observation, **change), 2.1)
             self.assertTrue(process.terminated)
+
+    def test_reused_pid_releases_old_helper_and_mask_even_when_selection_is_unknown(self):
+        old = replace(self.observation, app_started_at=100)
+        self.controller.tick(old, 1)
+        self.request(False, appStartedAt=100)
+        self.controller.tick(old, 2)
+        helper = self.launched[0][1]
+        self.controller.tick(replace(old, app_started_at=None), 2.1)
+        self.assertFalse(helper.terminated)
+        self.assertTrue(self.mask.status()["masked"])
+        self.controller.tick(replace(old, app_started_at=200, selection_known=False), 2.2)
+        self.assertTrue(helper.terminated)
+        self.assertFalse(self.mask.status()["masked"])
+        self.controller.tick(replace(old, app_started_at=200, overlay_hwnd=222), 2.3)
+        self.assertEqual(self.mask.status()["hwnd"], 222)
+        self.assertEqual(len(self.launched), 1)
+
+    def test_reused_pid_with_same_pet_cannot_inherit_a_pending_hide(self):
+        old = replace(self.observation, app_started_at=100)
+        self.controller.tick(old, 1)
+        self.request(False, appStartedAt=100)
+        self.controller.tick(old, 2)
+        self.controller.tick(replace(old, app_started_at=200, overlay_hwnd=None), 2.1)
+        self.assertTrue(self.launched[0][1].terminated)
+        self.assertFalse(self.mask.status()["masked"])
+        self.assertIsNone(self.controller.status()["desired"])
+        self.assertEqual(len(self.launched), 1)
 
     def test_real_owned_helper_timeout_stops_process_without_touching_ui(self):
         # A disposable Python child stands in for a blocked UIA provider. It

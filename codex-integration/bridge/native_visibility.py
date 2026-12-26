@@ -191,7 +191,9 @@ class NativeMiniController:
         self.last_result = None
         self.phase = "waiting-for-selection"
         self._selection = None
-        self._seen_open = False
+        # Losing the observer invalidates the mask, but does not start another
+        # activation of this pet or make it safe to replay a previous Show.
+        self._startup_selection = None
         self._desired = None
         self._desired_source = None
         self._attempts = 0
@@ -212,15 +214,17 @@ class NativeMiniController:
     def set_generation(self, generation):
         if generation == self._generation:
             return
-        self._cancel_helper("observer-generation-changed")
-        self.mask.restore()
+        self._release_target("observer-generation-changed")
         self._generation = generation
+        self.phase = "waiting-for-observer-generation"
+        self._report(time.monotonic(), None)
+
+    def _release_target(self, reason):
+        self._cancel_helper(reason)
+        self.mask.restore()
         self._last_trusted_observation = self._last_trusted_at = None
         self._selection = None
         self._desired = self._desired_source = None
-        self._seen_open = False
-        self.phase = "waiting-for-observer-generation"
-        self._report(time.monotonic(), None)
 
     def _cancel_helper(self, reason):
         """Stop only our own one-shot helper, before it can deliver stale input."""
@@ -333,7 +337,7 @@ class NativeMiniController:
                 self.logger.warning("native visibility status write failed")
 
     def tick(self, observation, now, source_failure=None):
-        self._poll(now)
+        changed = False
         if observation is not None:
             if not observation.running:
                 self._host_was_absent = True
@@ -347,8 +351,14 @@ class NativeMiniController:
                 host = (observation.pid, started)
                 if changed or self._host_was_absent:
                     self._host_start_pending = True
+                    self._startup_selection = None
                 self._last_host = host
                 self._host_was_absent = False
+        if changed:
+            # A reused PID can have the same selected avatar. Discard any old
+            # helper acknowledgement before it can mask the replacement GUI.
+            self._release_target("target-host-changed")
+        self._poll(now)
         known = observation is not None and observation.selection_known and observation.running
         uncertain = observation is None or (observation.running and not observation.selection_known)
         hard_failure = source_failure in ("stale", "generation", "invalid", "oversize", "future", "observer-stopped")
@@ -366,13 +376,9 @@ class NativeMiniController:
         if not known or not observation.full_selected:
             if known:
                 self._host_start_pending = False
-            self.mask.restore()
-            self._cancel_helper("target-no-longer-active")
-            self._desired = None
-            self._desired_source = None
-            self._selection = None
-            self._seen_open = False
-            self._last_trusted_observation = self._last_trusted_at = None
+                self._startup_selection = None
+            if not changed:
+                self._release_target("target-no-longer-active")
             self.phase = "native-mode" if known else "waiting-for-selection"
             self._report(now, observation)
             return
@@ -386,13 +392,16 @@ class NativeMiniController:
         if selection != self._selection:
             self._readiness_since = None
             self._selection = selection
-            self._seen_open = observation.overlay_open
-            # A legacy bridge may have closed a Mini whose persistent intent is
-            # still open. Restore that once; never undo a later explicit Hide.
-            self._desired = True if observation.requested_open is True and not observation.overlay_open else None
-            self._desired_source = "startup" if self._desired is not None else None
+            self._desired = self._desired_source = None
             self._attempts = 0
             self._next_action = 0.0
+        # The persistent intent can arrive later than the selected avatar.
+        # A legacy bridge may have left a requested Mini closed at startup.
+        if selection != self._startup_selection:
+            self._startup_selection = None
+            if observation.requested_open is True and not observation.overlay_open:
+                self._desired = True
+                self._desired_source = "startup"
         if self._show_on_start:
             self._show_on_start = False
             if not observation.overlay_open:
@@ -410,11 +419,11 @@ class NativeMiniController:
         if observation.overlay_hwnd:
             self.mask.mask(observation.overlay_hwnd, observation.pid)
         self._user_request(observation)
+        if observation.overlay_open or observation.requested_open is not None or self._desired is not None:
+            self._startup_selection = selection
         if self._desired_source == "startup" and observation.requested_open is False:
             self._desired = None
             self._desired_source = None
-        if observation.overlay_open:
-            self._seen_open = True
         if self._desired is not None and observation.overlay_open == self._desired:
             self._desired = None
             self._desired_source = None

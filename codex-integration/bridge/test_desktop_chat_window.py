@@ -44,6 +44,14 @@ class NativeTurnTests(unittest.TestCase):
         self.assertEqual(result, {"turn": {"id": "new-turn"}})
         self.assertEqual(self.session.turn_id, "new-turn")
 
+    def test_partial_index_does_not_authorize_a_send(self):
+        self.reader.read = lambda ids: {'available': True, 'threads': {'test-thread': {
+            'threadId': 'test-thread', 'visible': True, 'turns': [], 'historyIncomplete': True}}}
+        self.assertIsNone(self.session.next_change('test-thread'))
+        self.session._invoke = lambda op, before_commit, **kw: before_commit()
+        with self.assertRaises(DesktopWindowRejected):
+            self.session.start_turn('test-thread', 'fixture', timeout=0)
+
     def test_unconfirmed_invocation_is_never_repeated(self):
         count = []
 

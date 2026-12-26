@@ -223,7 +223,7 @@ class DesktopStreamReducer:
         if isinstance(pending, list) and any(isinstance(item, dict) and item.get("terminal") is not True
                                              for item in pending):
             return True
-        candidates = []
+        canonical_turns = []
         history = state.get("turnHistory")
         if isinstance(history, dict) and history.get("kind") == "canonical":
             canonical = history.get("history", {})
@@ -236,12 +236,20 @@ class DesktopStreamReducer:
                     for entry in island.get("entries", []):
                         item = entities.get(entry.get("value")) if isinstance(entry, dict) else None
                         if isinstance(item, dict):
-                            candidates.append(item)
+                            canonical_turns.append(item)
+        # The two histories have no shared ordering. Check each tail before
+        # deduplication so an older entry cannot become the current turn.
+        if canonical_turns and canonical_turns[-1].get("status") == "inProgress":
+            return True
         turns = state.get("turns", [])
-        if isinstance(turns, list):
-            known = {_turn_id(item) for item in candidates}
-            candidates.extend(item for item in turns if isinstance(item, dict) and _turn_id(item) not in known)
-        return bool(candidates and candidates[-1].get("status") == "inProgress")
+        if not isinstance(turns, list):
+            return False
+        latest = next((item for item in reversed(turns) if isinstance(item, dict)), None)
+        if not latest or latest.get("status") != "inProgress":
+            return False
+        # As in _find_turn, canonical history has priority for the same ID.
+        latest_id = _turn_id(latest)
+        return not latest_id or not any(_turn_id(item) == latest_id for item in canonical_turns)
 
     def _publish(self):
         if self._state is None or self.turn_id is None:

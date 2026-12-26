@@ -67,6 +67,24 @@ class StreamTests(unittest.TestCase):
         self.reader.bind_turn("old")
         self.assertTrue(self.reader.completed)
 
+    def test_busy_checks_each_history_tail_and_prefers_canonical_for_duplicates(self):
+        cases = [
+            ("active canonical", [turn()], [turn("old", "completed")], True),
+            ("active transient", [turn("old", "completed")], [turn()], True),
+            ("stale duplicate", [turn(status="completed")], [turn()], False),
+            ("stale canonical", [turn("old"), turn(status="completed")], [turn("old")], False),
+            ("stale transient", [turn(status="completed")], [turn("old"), turn(status="completed")], False),
+        ]
+        for revision, (name, canonical, legacy, expected) in enumerate(cases, 1):
+            with self.subTest(name=name):
+                value = snapshot(revision=revision)
+                entities = {f"entity-{i}": item for i, item in enumerate(canonical)}
+                value["conversationState"]["turns"] = legacy
+                value["conversationState"]["turnHistory"] = {"kind": "canonical", "history": {
+                    "entitiesByKey": entities, "islands": [{"entries": [{"value": key} for key in entities]}]}}
+                self.reader.apply_change(value)
+                self.assertIs(self.reader.busy, expected)
+
     def test_reasoning_content_and_other_turns_never_emitted(self):
         value = snapshot()
         value["conversationState"]["turns"].insert(0, turn("other", "completed", "OTHER_SECRET"))

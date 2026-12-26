@@ -81,7 +81,9 @@ class OriginalArchive:
             name = toc[cursor + 18:cursor + size].rstrip(b"\0").decode("utf-8")
             self.entries[name] = (offset, packed, unpacked, compressed, kind)
             cursor += size
-        self.pyz = self.read_entry("PYZ.pyz")
+        # Keep uncompressed PYZ bytes in the original EXE buffer for the
+        # lifetime of the importer. The public read_entry API still returns bytes.
+        self.pyz = self._entry_payload("PYZ.pyz")
         if self.pyz[:4] != b"PYZ\0":
             raise RuntimeError("The embedded Python module archive is invalid")
         if self.pyz[4:8] != importlib.util.MAGIC_NUMBER:
@@ -92,8 +94,12 @@ class OriginalArchive:
         self.modules = dict(marshal.loads(self.pyz[pyz_toc_offset:]))
 
     def read_entry(self, name: str) -> bytes:
+        return bytes(self._entry_payload(name))
+
+    def _entry_payload(self, name: str) -> bytes | memoryview:
         offset, packed, unpacked, compressed, _ = self.entries[name]
-        payload = self.data[self.start + offset:self.start + offset + packed]
+        start = self.start + offset
+        payload = memoryview(self.data)[start:start + packed]
         if len(payload) != packed:
             raise RuntimeError(f"Truncated original entry: {name}")
         if compressed:

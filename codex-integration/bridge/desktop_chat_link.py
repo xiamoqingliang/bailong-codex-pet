@@ -17,10 +17,13 @@ import uuid
 
 from desktop_chat_adapter import DesktopStreamReducer, DesktopStreamError, NeedsSnapshot, install_session_class
 from desktop_chat_window import DesktopChatWindow, DesktopWindowRejected
-from desktop_ipc import DesktopIpcClient, DesktopIpcError, DesktopOutcomeUnknown, DesktopPipeMissing, DesktopUnavailable
+from desktop_ipc import (DesktopIpcClient, DesktopIpcError, DesktopOutcomeUnknown, DesktopPipeMissing,
+                         DesktopRequestError, DesktopUnavailable)
 
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
+_STOP_NOT_SENT = "未能发出停止请求。任务可能仍在执行，请在 Codex 的同一聊天中检查。"
+_STOP_UNCONFIRMED = "未能确认停止结果。任务可能仍在执行，请在 Codex 的同一聊天中检查。"
 
 
 def open_desktop_thread(thread_id):
@@ -46,14 +49,26 @@ def make_session_class(backend, *, client_factory=DesktopIpcClient,
             self._desktop_submitted = False
 
         def _check_cancel(self):
+            """Return True when a stop receipt still needs a terminal stream event."""
             if not self.cancel.is_set():
-                return
-            if self._desktop_submitted and self.turn_id and self._desktop_client is not None:
-                try:
-                    self._desktop_client.interrupt(self.thread_id, self.turn_id)
-                except (DesktopIpcError, OSError):
-                    raise backend.TaskCancelled("已请求停止；连接未确认，请在 Codex 中检查最终状态。")
-            raise backend.TaskCancelled("任务已停止，已有内容仍保留在同一 Codex 聊天中。")
+                return False
+            if not self._desktop_submitted:
+                raise backend.TaskCancelled("已取消发送，消息没有发送。")
+            if not self.turn_id or self._desktop_client is None:
+                raise RuntimeError(_STOP_NOT_SENT)
+            try:
+                receipt = self._desktop_client.interrupt(self.thread_id, self.turn_id)
+            except DesktopWindowRejected as error:
+                raise RuntimeError(_STOP_NOT_SENT) from error
+            except DesktopRequestError as error:
+                raise RuntimeError("Codex 拒绝了停止请求。请在同一聊天中检查任务状态。") from error
+            except (DesktopIpcError, OSError) as error:
+                raise RuntimeError(_STOP_UNCONFIRMED) from error
+            # The native window returns None after checking this exact turn in
+            # history. The IPC owner returns a receipt before the stream settles.
+            if receipt is None:
+                raise backend.TaskCancelled("任务已停止，已有内容仍保留在同一 Codex 聊天中。")
+            return True
 
         def _create_thread_only(self, prompt):
             """No turn/start here: seed one persistent chat and release stdio."""
@@ -147,6 +162,7 @@ def make_session_class(backend, *, client_factory=DesktopIpcClient,
         def run(self, prompt):
             self._desktop_submitted = False
             self.turn_id = None
+            awaiting_stop = False
             if not isinstance(prompt, str) or not prompt.strip():
                 raise ValueError("请输入要发送的内容。")
             try:
@@ -173,7 +189,10 @@ def make_session_class(backend, *, client_factory=DesktopIpcClient,
                 self._desktop_stream.bind_turn(turn_id)
                 deadline = clock() + inactivity_timeout
                 while not self._desktop_stream.terminal:
-                    self._check_cancel()
+                    if not awaiting_stop and self._check_cancel():
+                        awaiting_stop = True
+                        deadline = clock() + 4.0
+                        self.emit("progress", "已请求停止，正在等待 Codex 确认。")
                     if clock() >= deadline:
                         raise DesktopUnavailable("Codex chat stream was inactive too long")
                     change = self._desktop_client.next_change(self.thread_id, timeout=0.25)
@@ -184,7 +203,7 @@ def make_session_class(backend, *, client_factory=DesktopIpcClient,
                     except NeedsSnapshot:
                         self._desktop_client.request_snapshot(self.thread_id)
                         continue
-                    if changed:
+                    if changed and not awaiting_stop:
                         deadline = clock() + inactivity_timeout
                 if self._desktop_stream.status == "interrupted":
                     raise backend.TaskCancelled("任务已在 Codex 中停止，已有内容保留在同一聊天中。")
@@ -200,6 +219,8 @@ def make_session_class(backend, *, client_factory=DesktopIpcClient,
                     raise backend.TaskCancelled("已取消发送，消息没有发送。") from error
                 raise RuntimeError(str(error)) from error
             except (DesktopIpcError, DesktopStreamError, OSError) as error:
+                if awaiting_stop:
+                    raise RuntimeError(_STOP_UNCONFIRMED) from error
                 if self._desktop_submitted:
                     raise RuntimeError("与 Codex 的同步确认中断，消息可能已在执行；请先查看同一聊天，避免重复发送。") from error
                 raise RuntimeError("尚未连接到 Codex 中的对应聊天，消息没有发送。请确认 Codex 已打开并已加载此聊天后重试。") from error

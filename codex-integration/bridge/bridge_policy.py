@@ -54,8 +54,8 @@ def _configured_ids() -> frozenset[str]:
         return frozenset()
 
 
-def full_mode_selected(state: object) -> bool:
-    """Return true only for a known, enabled dedicated full-Bailong selection."""
+def full_mode_selection(state: object) -> bool | None:
+    """Distinguish an unreadable identity map from a confirmed change of pet."""
     if (not isinstance(state, dict) or state.get("selectionKnown") is not True
             or state.get("nativePetVisible") is not True):
         return False
@@ -64,7 +64,7 @@ def full_mode_selected(state: object) -> bool:
         return False
     configured = _configured_ids()
     if not configured:
-        return False
+        return None
     if selected in configured:
         return True
     # Accept only the observer's exact migration of our configured local slug.
@@ -73,6 +73,11 @@ def full_mode_selected(state: object) -> bool:
     return bool(FULL_LOCAL_ID in configured and isinstance(migrated, list)
                 and _CLOUD_ID.fullmatch(selected)
                 and any(isinstance(value, str) and value == selected for value in migrated))
+
+
+def full_mode_selected(state: object) -> bool:
+    """Only a confirmed, enabled dedicated selection may display a worker."""
+    return full_mode_selection(state) is True
 
 
 def full_mode_visible(state: object) -> bool:

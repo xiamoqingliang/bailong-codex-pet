@@ -269,12 +269,16 @@ def attach(widget, owner, role):
             self._preparing = True
             if self.role not in CONTROL_ROLES and self.enabled() and not was_visible:
                 widget.setWindowOpacity(0)
+            generation = self._generation
             self._applying = True
             try:
                 QWidget.show(widget)
             finally:
                 self._applying = False
                 self._preparing = False
+            # The Show event can synchronously start a hide if the layout has no room.
+            if generation != self._generation:
+                return
             if self.role == 'history':
                 self.target = QPoint(widget.pos())
             self._stamp = self.owner_stamp()

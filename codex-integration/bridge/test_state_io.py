@@ -11,6 +11,19 @@ import bridge_supervisor
 import native_visibility as visibility
 
 
+class LayoutTests(unittest.TestCase):
+    def test_damaged_positions_do_not_abort_startup(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'layout.json'
+            self.assertIsNone(bridge_pet.read_layout_position(path))
+            for value in (None, 45, ['x'], {}, {'position': [True, 2]}, {'position': [1, 1 << 32]},
+                          {'position': [1]}, {'position': ['1', 2]}):
+                path.write_text(json.dumps(value), encoding='utf-8')
+                self.assertIsNone(bridge_pet.read_layout_position(path), value)
+            path.write_text('{"position": [-1920, 50]}', encoding='utf-8-sig')
+            self.assertEqual(bridge_pet.read_layout_position(path), [-1920, 50])
+
+
 class StateIOTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="bailong-transient-state-")

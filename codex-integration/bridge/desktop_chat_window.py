@@ -11,7 +11,7 @@ from threading import Thread
 import time
 
 from bridge_supervisor import powershell_path, read_observation
-from conversation_sync import ACTIVE, ConversationReader
+from conversation_index import ACTIVE, ConversationReader
 from desktop_ipc import DesktopIpcError, DesktopOutcomeUnknown
 
 
@@ -100,6 +100,8 @@ class DesktopChatWindow:
         record = result["threads"].get(self.thread_id)
         if not record or not record["visible"] or record["threadId"] != self.thread_id:
             raise _rejected("chat")
+        if record.get("historyIncomplete"):
+            return None
         return record["turns"]
 
     def next_change(self, thread_id, timeout=0.25):
@@ -224,11 +226,19 @@ class DesktopChatWindow:
                 raise _rejected("busy")
 
         check_active_turn()
-        self.open_thread(thread_id)
+        try:
+            self.open_thread(thread_id)
+        except OSError as error:
+            raise _rejected("window") from error
         self._invoke("stop", check_active_turn)
         deadline = time.monotonic() + 4
         while time.monotonic() < deadline:
-            turns = self._turns() or []
+            try:
+                turns = self._turns() or []
+            except DesktopWindowRejected as error:
+                # The stop was already invoked. A missing chat here cannot
+                # establish that the helper rejected the action beforehand.
+                raise DesktopOutcomeUnknown("Cannot verify the stopped turn") from error
             if any(turn["codexTurnId"] == turn_id and turn["status"] == "interrupted" for turn in turns):
                 return
             time.sleep(POLL_INTERVAL)

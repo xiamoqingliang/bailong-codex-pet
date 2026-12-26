@@ -6,6 +6,7 @@ import io
 import hashlib
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -61,7 +62,6 @@ class InstallerTests(unittest.TestCase):
             path = self.root / "codex-integration/bridge" / name
             if not path.exists():
                 path.write_text("# fixture dependency", encoding="utf-8")
-        import shutil
         shutil.copy2(Path(__file__).resolve().parents[1] / "codex-integration/bridge/asset_source.py", self.root / "codex-integration/bridge/asset_source.py")
         assets = self.root / "outputs/白龙桌宠素材"
         animation_records = [{"file": f"animation{i}.webm"} for i in range(35)]
@@ -88,10 +88,16 @@ class InstallerTests(unittest.TestCase):
         (self.home / "config.toml").write_bytes(raw)
 
     def test_check_creates_nothing_and_launches_nothing(self):
-        result = self.install(check=True)
+        files = set(self.base.rglob("*"))
+        with mock.patch.object(setup, "InstallGuard") as guard, \
+                mock.patch.object(setup.sys, "dont_write_bytecode", False), \
+                mock.patch.object(setup.sys, "pycache_prefix", str(self.base / "bytecode")):
+            result = self.install(check=True)
+        guard.assert_not_called()
         self.assertTrue(result["checkOnly"])
         self.assertEqual(5, result["filesChanged"])
         self.assertFalse(self.user.exists())
+        self.assertEqual(files, set(self.base.rglob("*")))
         self.assertEqual([], self.runtime.launches)
 
     def test_new_install_preserves_unicode_paths_and_initializes_selection(self):
@@ -329,6 +335,75 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(0, second["filesChanged"])
         self.assertEqual(stamps, {p: p.stat().st_mtime_ns for p in stamps})
 
+    @unittest.skipUnless(os.name == "nt", "Windows registration mutex")
+    def test_concurrent_install_cannot_capture_partial_registration(self):
+        self.config(b'[desktop]\nselected-avatar-id = "custom:previous"\navatar-overlay-pet-visible = false\n')
+        other = shutil.copytree(self.root, self.base / "other" / "data")
+        startup = self.startup / "BailongCodexBridge.vbs"
+        receipt = self.home / "pet-install-receipts/bailong-full.json"
+        write = setup.atomic_write
+        attempts = []
+
+        def interleave(path, content):
+            write(path, content)
+            if path == startup and not attempts:
+                self.assertFalse(receipt.exists())
+                for package in (self.root, other):
+                    attempts.append(package)
+                    with self.assertRaisesRegex(setup.InstallBusyError, "等待安装结束"):
+                        setup.install(package, self.user, self.startup, runtime=self.runtime)
+
+        with mock.patch.object(setup, "atomic_write", side_effect=interleave):
+            self.assertTrue(self.install()["ok"])
+        self.assertEqual(attempts, [self.root, other])
+        self.assertEqual(len(self.runtime.launches), 1)
+        self.assertEqual(startup.read_bytes(), setup.startup_bytes(self.root))
+        self.assertTrue((self.home / "pets/bailong-full/pet.json").is_file())
+        before = json.loads(receipt.read_bytes())["desktopBefore"]
+        self.assertEqual(before["selected-avatar-id"]["value"], "custom:previous")
+        self.assertFalse(before["avatar-overlay-pet-visible"]["value"])
+        self.assertEqual(self.install()["filesChanged"], 0)
+
+    @unittest.skipUnless(os.name == "nt", "Windows registration mutex")
+    def test_busy_command_does_not_write_a_competing_diagnostic(self):
+        first = setup.InstallGuard(self.home.resolve())
+        try:
+            self.assertTrue(first.acquired)
+            with mock.patch.object(setup, "__file__", str(self.root / "install.py")), \
+                    mock.patch.object(setup.sys, "argv", ["install.py"]), \
+                    mock.patch.object(Path, "home", return_value=self.user), \
+                    mock.patch.object(setup, "current_startup", return_value=self.startup), \
+                    mock.patch.object(setup, "WindowsRuntime", return_value=self.runtime), \
+                    mock.patch.object(setup.sys, "stderr", io.StringIO()) as stderr:
+                self.assertEqual(setup.main(), 1)
+        finally:
+            first.close()
+        self.assertIn("等待安装结束", stderr.getvalue())
+        self.assertFalse(self.user.exists())
+        self.assertFalse((self.root / "install-diagnostic.json").exists())
+        self.assertFalse((self.root / "install-status.txt").exists())
+        self.assertEqual(self.runtime.launches, [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows registration mutex")
+    def test_registration_mutex_excludes_another_process_only_for_same_home(self):
+        first = setup.InstallGuard(self.home)
+        try:
+            self.assertTrue(first.acquired)
+            probe = (
+                "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+                "from compact_install import InstallGuard; home = Path(sys.argv[2]); "
+                "same = InstallGuard(home); other = InstallGuard(home.with_name('other')); "
+                "print(same.acquired, other.acquired); same.close(); other.close()"
+            )
+            result = subprocess.run([setup.sys.executable, "-I", "-B", "-X", "utf8", "-c", probe,
+                                     str(Path(setup.__file__).parent), str(self.home)],
+                                    capture_output=True, timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), b"False True")
+        finally:
+            first.close()
+        self.assertFalse(self.user.exists())
+
     def test_receipt_retains_initial_settings_across_repeat_and_directory_migration(self):
         self.config(b'[desktop]\nselected-avatar-id = "custom:previous"\navatar-overlay-pet-visible = false\n')
         self.install()
@@ -360,6 +435,62 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.install()
         self.assertEqual((self.home / "config.toml").read_bytes(), b'model = "keep"\n')
+        self.assertFalse((self.startup / "BailongCodexBridge.vbs").exists())
+        self.assertFalse((self.home / "pets/bailong-full/pet.json").exists())
+        self.assertEqual(self.runtime.launches, [])
+
+    def test_rollback_continues_after_locked_startup_and_preserves_first_error(self):
+        source = b'[desktop]\nselected-avatar-id = "custom:previous"\n'
+        self.config(source)
+        startup = self.startup / "BailongCodexBridge.vbs"
+        receipt = self.home / "pet-install-receipts/bailong-full.json"
+        cause = OSError(28, "private receipt error")
+        write, unlink = setup.atomic_write, Path.unlink
+
+        def reject_receipt(path, content):
+            if path == receipt:
+                raise cause
+            write(path, content)
+
+        def reject_startup_removal(path, *args, **kwargs):
+            if path == startup:
+                raise PermissionError("private startup error")
+            unlink(path, *args, **kwargs)
+
+        with mock.patch.object(setup, "atomic_write", side_effect=reject_receipt), \
+                mock.patch.object(Path, "unlink", reject_startup_removal):
+            with self.assertRaisesRegex(setup.InstallError, "回滚不完整") as raised:
+                self.install()
+        error = raised.exception
+        self.assertIs(error.__cause__, cause)
+        self.assertEqual(setup.error_details(error)["cause"]["errno"], 28)
+        self.assertIn("BailongCodexBridge.vbs", str(error))
+        self.assertIn("PermissionError", str(error))
+        self.assertNotIn("private", str(error))
+        self.assertNotIn(str(self.base), str(error))
+        self.assertTrue(startup.is_file())
+        self.assertFalse(receipt.exists())
+        self.assertEqual((self.home / "config.toml").read_bytes(), source)
+        for name in ("pet.json", "spritesheet.webp"):
+            self.assertFalse((self.home / "pets/bailong-full" / name).exists())
+        self.assertEqual(self.runtime.launches, [])
+        self.assertTrue(self.install()["ok"])
+
+    def test_rollback_reports_and_preserves_concurrent_edit(self):
+        config = self.home / "config.toml"
+        source = b'model = "edited outside installer"\n'
+        write = setup.atomic_write
+
+        def reject_receipt(path, content):
+            if path.parent.name == "pet-install-receipts":
+                config.write_bytes(source)
+                raise OSError("receipt failure")
+            write(path, content)
+
+        with mock.patch.object(setup, "atomic_write", side_effect=reject_receipt):
+            with self.assertRaisesRegex(setup.InstallError, "config.toml（已被其他程序修改）"):
+                self.install()
+        self.assertEqual(config.read_bytes(), source)
         self.assertFalse((self.startup / "BailongCodexBridge.vbs").exists())
         self.assertFalse((self.home / "pets/bailong-full/pet.json").exists())
         self.assertEqual(self.runtime.launches, [])
@@ -695,8 +826,19 @@ class InstallerTests(unittest.TestCase):
             self.install()
         self.assertFalse(self.user.exists())
 
+    def test_invalid_entry_types_are_refused_before_install(self):
+        path = self.root / 'codex-integration/full-entry/pet.json'
+        value = json.loads(path.read_text(encoding='utf-8-sig'))
+        for invalid in ([], None, dict(value, spriteVersionNumber=True), dict(value, spriteVersionNumber=1.0)):
+            with self.subTest(value=invalid):
+                path.write_text(json.dumps(invalid), encoding='utf-8')
+                with self.assertRaises(setup.InstallError):
+                    setup.validate_package(self.root)
+
     def test_missing_uninstaller_or_bridge_dependency_is_rejected_before_install(self):
-        for name in ("uninstall.ps1", "codex-integration/bridge/native_menu_shield.cs"):
+        for name in ("uninstall.ps1", "codex-integration/bridge/native_menu_shield.cs",
+                     "codex-integration/bridge/animation_stream.py",
+                     "codex-integration/bridge/conversation_index.py"):
             path = self.root / name
             original = path.read_bytes()
             path.unlink()

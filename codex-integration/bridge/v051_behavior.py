@@ -274,7 +274,7 @@ class V051Behavior:
             return
         policy = self.window_policy()
         if not policy.settings_open() and self._quota_lease():
-            return self._queue_notice(method, args)
+            return self._queue_notice(method, args, milliseconds)
         policy.system_popup('notice', lambda remaining: self._render_notice(method, args, remaining), milliseconds)
 
     def say(self, text, ms=4000):
@@ -476,24 +476,23 @@ class V051Behavior:
             self._quota_connect_timer = QTimer(self)
             self._quota_connect_timer.setSingleShot(True)
             self._quota_connect_timer.timeout.connect(self._quota_connection_timeout)
-        self._quota_connect_timer.start(30000)
+        # Upstream reuses a running worker when the query is clicked again.
+        if not self._quota_connect_timer.isActive():
+            self._quota_connect_timer.start(30000)
 
     def _quota_connection_timeout(self):
-        if not self.quota_inflight or self.quota_generation != self.generation:
+        if not self.quota_inflight:
             return
         self._cancel_quota_worker()
-        self.quota_failed('连接等待超时，请确认 Codex 已启动、已登录且网络可用。')
+        self._finish_quota_query(self.worker, [], '连接等待超时，请确认 Codex 已启动、已登录且网络可用。')
         self.quota_generation = -1
 
     def _cancel_quota_worker(self):
         worker = getattr(self, 'worker', None)
         if worker is None:
             return
-        for signal, callback in ((worker.ready, self.quota_ready), (worker.failed, self.quota_failed)):
-            try:
-                signal.disconnect(callback)
-            except (RuntimeError, TypeError):
-                pass
+        # Disconnecting can erase sender() for signals already queued by Qt.
+        # Keep their source so a late reply cannot finish a newer request.
         cancel = getattr(worker, 'cancel', None)
         if cancel is not None:
             cancel.set()
@@ -505,26 +504,40 @@ class V051Behavior:
                                     if worker in self._retired_quota_workers else None)
 
     def quota_ready(self, windows):
+        self._finish_quota_query(self.sender(), windows)
+
+    def quota_failed(self, error):
+        self._finish_quota_query(self.sender(), [], error)
+
+    def _finish_quota_query(self, worker, windows, error=None):
+        if worker is not None and (worker is not self.worker or not self.quota_inflight):
+            return
         if hasattr(self, '_quota_connect_timer'):
             self._quota_connect_timer.stop()
         self.quota_inflight = False
-        query_speech = self._quota_speech_active
-        self._quota_speech_active = False
-        if self.desktop_hidden() or self.quota_generation != self.generation:
+        if self._quota_speech_active:
+            self._quota_speech_active = False
+            self.bubble.hide()
+            self.bubble_timer.stop()
+        # Dragging or previewing an animation can supersede the result, but
+        # the query still owns its timeout and loading UI until it finishes.
+        hidden = self.desktop_hidden()
+        if hidden or self.quota_generation != self.generation:
             if self.quota_panel is not None:
                 self.quota_panel.hide()
+            if not hidden:
+                # Settings may have closed while a notice was waiting for
+                # this query. No result timer will call dismiss_quota now.
+                self.window_policy().flush()
             return
         from quota_panel import create_quota_panel
         if self.quota_panel is None:
             self.quota_panel = create_quota_panel(self)
-        if query_speech:
-            self.bubble.hide()
-            self.bubble_timer.stop()
         def display(remaining):
-            self.quota_panel.display(windows)
+            self.quota_panel.display(windows, error=error)
             self._start_quota_deadline(remaining)
-        self.window_policy().system_popup('quota', display, 12000)
-        if getattr(self, 'activity_cards', None) is not None:
+        self.window_policy().system_popup('quota', display, 12000 if error is None else 8000)
+        if error is None and getattr(self, 'activity_cards', None) is not None:
             self.activity_cards.sync_geometry()
 
     def quota(self):
@@ -540,6 +553,10 @@ class V051Behavior:
             super().quota()
         finally:
             self._creating_quota_speech = False
+        if self.quota_inflight:
+            if hasattr(self, '_quota_hide_timer'):
+                self._quota_hide_timer.stop()
+            self._start_quota_connection_timeout()
         if self.quota_inflight and not self.desktop_hidden():
             if self.quota_panel is None:
                 self.quota_panel = create_quota_panel(self)
@@ -548,31 +565,7 @@ class V051Behavior:
             if motion is not None:
                 motion.arm_expiry(None)
             self.quota_panel.display([], loading=True)
-            if hasattr(self, '_quota_hide_timer'):
-                self._quota_hide_timer.stop()
-            self._start_quota_connection_timeout()
         self.window_policy().schedule_stack()
-
-    def quota_failed(self, error):
-        if hasattr(self, '_quota_connect_timer'):
-            self._quota_connect_timer.stop()
-        self.quota_inflight = False
-        query_speech = self._quota_speech_active
-        self._quota_speech_active = False
-        if self.desktop_hidden() or self.quota_generation != self.generation:
-            if self.quota_panel is not None:
-                self.quota_panel.hide()
-            return
-        from quota_panel import create_quota_panel
-        if self.quota_panel is None:
-            self.quota_panel = create_quota_panel(self)
-        if query_speech:
-            self.bubble.hide()
-            self.bubble_timer.stop()
-        def display(remaining):
-            self.quota_panel.display([], error=error)
-            self._start_quota_deadline(remaining)
-        self.window_policy().system_popup('quota', display, 8000)
 
     def dismiss_quota(self):
         query_speech = self._quota_speech_active
@@ -582,11 +575,11 @@ class V051Behavior:
             self._quota_hide_timer.stop()
         if hasattr(self, '_quota_connect_timer'):
             self._quota_connect_timer.stop()
+        if self.quota_inflight:
+            self.quota_generation = -1
+            self._cancel_quota_worker()
+            self.quota_inflight = False
         if self.quota_panel is not None:
-            if self.quota_panel.isVisible() and self.quota_inflight:
-                self.quota_generation = -1
-                self._cancel_quota_worker()
-                self.quota_inflight = False
             self.quota_panel.hide()
         policy = getattr(self, '_window_policy', None)
         if policy is not None:
@@ -619,7 +612,7 @@ class V051Behavior:
             return
         super().idle()
 
-    def _queue_notice(self, method, args):
+    def _queue_notice(self, method, args, milliseconds):
         from PySide6.QtCore import QTimer
         if not hasattr(self, '_notice_timer'):
             self._notices = deque(maxlen=16)
@@ -630,7 +623,7 @@ class V051Behavior:
             self._notices = deque((item for item in self._notices if item[0] != method), maxlen=16)
         else:
             self._notices = deque((item for item in self._notices if item[0] != 'task_progress'), maxlen=16)
-        self._notices.append((method, args))
+        self._notices.append((method, args, milliseconds))
         self._notice_timer.start()
 
     def _flush_notices(self):
@@ -643,8 +636,8 @@ class V051Behavior:
         if not self._notices:
             self._notice_timer.stop()
             return
-        method, args = self._notices.popleft()
-        getattr(self, method)(*args)
+        # Completion sound and animation already ran when the event arrived.
+        self._request_notice(*self._notices.popleft())
         if not self._notices:
             self._notice_timer.stop()
 

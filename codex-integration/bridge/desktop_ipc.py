@@ -383,4 +383,6 @@ class DesktopIpcClient:
         self.owners.clear()
         self.changes.clear()
         self._queued_bytes = 0
+        self.client_id = "initializing-client"
+        self._fatal = None
         self.transport.close()

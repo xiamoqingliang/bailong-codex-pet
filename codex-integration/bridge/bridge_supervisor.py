@@ -19,7 +19,7 @@ import subprocess
 import sys
 import time
 
-from bridge_policy import full_mode_selected
+from bridge_policy import full_mode_selection
 from native_visibility import (BoundedStateFile, NativeMiniController, request_visibility,
                                publish_observer_generation, valid_observer_state)
 
@@ -77,8 +77,9 @@ def read_observation(path: Path, now: float, minimum_mtime: float = 0.0,
                            and type(native_visible) is bool)
         hwnd = data.get("overlayHwnd")
         hwnd = hwnd if type(hwnd) is int and hwnd > 0 else None
+        full = full_mode_selection(data)
         return Observation(data["running"], data["overlayOpen"], pid if data["running"] else None,
-                           full_mode_selected(data), selection_known,
+                           full is True, selection_known and full is not None,
                            selected if isinstance(selected, str) else None,
                            native_visible if type(native_visible) is bool else None, hwnd,
                            data.get('requestedOpen') if type(data.get('requestedOpen')) is bool else None,
@@ -175,7 +176,9 @@ class WorkerPolicy:
             self.manual_suppressed = False
             self.retry_at = None
             return
-        if returncode == 0:
+        # Losing the singleton race is a failed launch. Share the bounded
+        # retry budget with crashes without treating the conflict as Quit.
+        if returncode == 0 and exit_reason != "existing-pet":
             self.manual_suppressed = True
             self.retry_at = None
         elif self.crash_retries < MAX_WORKER_RETRIES:
@@ -205,8 +208,12 @@ def read_worker_exit(path: Path, worker_pid: int, returncode: int,
         return fallback
     phases = ("closing", "stopped") if closing else (("stopped",) if returncode == 0 else ("error",))
     stamp = data.get("updatedAt")
-    if (data.get("phase") not in phases or type(stamp) not in (int, float)
-            or stamp < minimum_mtime or stamp > time.time() + 2):
+    if type(stamp) not in (int, float) or not minimum_mtime <= stamp <= time.time() + 2:
+        return fallback
+    if (not closing and returncode == 0 and data.get("phase") == "existing-pet"
+            and "exitReason" not in data and "exitHostPid" not in data):
+        return WorkerExit("existing-pet", verified=True)
+    if data.get("phase") not in phases:
         return fallback
     reason = data.get("exitReason")
     if reason not in ("user", "codex-closed", "supervisor-stop", "error"):
@@ -414,20 +421,33 @@ def signal_stop(base: Path, name: str) -> None:
     (base / name).write_text(utc_now() + "\n", encoding="utf-8")
 
 
+def _stop_signature(path: Path) -> tuple[int, int, int] | None:
+    """Distinguish a previous shutdown from a new request during startup."""
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_mtime_ns, info.st_size
+
+
 def run_supervisor(base: Path = BASE, *, show_on_start=False) -> int:
     uninstall_marker = base.parents[1] / "uninstall.request"
     if uninstall_marker.exists():
         return 0
+    stop_path = base / "supervisor.stop"
+    original_stop = _stop_signature(stop_path)
     mutex = WindowsMutex()
     acquired = mutex.acquire()
     # An explicit re-enable may arrive while the previous owner is still
     # shutting down. Wait for ownership instead of silently losing that start.
     deadline = time.monotonic() + 45.0
-    while not acquired and (base / 'supervisor.stop').exists() and time.monotonic() < deadline:
+    while not acquired and original_stop is not None and time.monotonic() < deadline:
+        if _stop_signature(stop_path) != original_stop:
+            return 0
         time.sleep(0.25)
         acquired = mutex.acquire()
     if not acquired:
-        return 1 if (base / 'supervisor.stop').exists() else 0
+        return 1 if original_stop is not None and _stop_signature(stop_path) == original_stop else 0
     # Do not erase stop requests while a previous owner is still waiting on
     # its original engine's graceful chat/thread shutdown.
     # A fresh installation has no status file. Invalid/incomplete old state is
@@ -443,7 +463,12 @@ def run_supervisor(base: Path = BASE, *, show_on_start=False) -> int:
     pending = ([pid for pid in pending if type(pid) is int and pid > 0]
                if isinstance(pending, list) else [])
     while any(process_alive(pid) for pid in pending) and time.monotonic() < deadline:
+        if _stop_signature(stop_path) != original_stop:
+            break
         time.sleep(0.25)
+    if _stop_signature(stop_path) != original_stop:
+        mutex.close()
+        return 0
     if any(process_alive(pid) for pid in pending):
         mutex.close()
         return 1
@@ -485,6 +510,8 @@ def run_supervisor(base: Path = BASE, *, show_on_start=False) -> int:
             stop_reason = "uninstall-request"
             return 0
         for name in STOP_NAMES:
+            if name == "supervisor.stop" and (original_stop is None or _stop_signature(stop_path) != original_stop):
+                continue
             (base / name).unlink(missing_ok=True)
         worker_command = [str(pythonw_path()), str(base / "bridge_pet.py")]
         if not (base / "bridge_pet.py").is_file():

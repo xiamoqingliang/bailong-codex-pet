@@ -8,24 +8,14 @@ from __future__ import annotations
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from datetime import datetime
 import hashlib
 import html
 import importlib
 import json
-import os
-from pathlib import Path
-import re
-import sqlite3
 import time
 import uuid
+from conversation_index import ACTIVE, MAX_DETAIL_CHARS, ConversationReader, text, timestamp, valid_id
 from file_diff import file_placeholder, create_file_views
-
-IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z')
-UUID = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}')
-ACTIVE = {'inProgress', 'running', 'pending', 'waitingForApproval', 'waitingForInput'}
-ITEM_TYPES = "('userMessage','agentMessage','reasoning','commandExecution','fileChange')"
-MAX_DETAIL_CHARS = 1024 * 1024
 
 
 def code_excerpt(value, max_lines=8, max_chars=800):
@@ -70,235 +60,27 @@ def tool_status(message):
             'waitingForApproval': '等待确认', 'waitingForInput': '等待输入'}.get(status, '状态待更新')
 
 
-def valid_id(value):
-    return isinstance(value, str) and bool(IDENTIFIER.fullmatch(value))
-
-
-def text(value):
-    return value if isinstance(value, str) else ''
-
-
-def timestamp(value, milliseconds=False):
-    if not isinstance(value, (int, float)):
-        return ''
-    try:
-        return datetime.fromtimestamp(value / 1000 if milliseconds else value).isoformat(timespec='seconds')
-    except (ValueError, OverflowError, OSError):
-        return ''
-
-
-def open_readonly(path):
-    connection = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=0.15)
-    connection.execute('PRAGMA query_only=ON')
-    connection.row_factory = sqlite3.Row
-    connection.execute('BEGIN')
-    return connection
-
-
-class ConversationReader:
-    def __init__(self, home=None):
-        self.home = Path(home or os.environ.get('CODEX_HOME') or Path.home() / '.codex')
-        self.cache = {}
-
-    def read(self, thread_ids):
-        requested = {value for value in thread_ids if valid_id(value)}
-        result = {'available': False, 'threads': {}}
-        if not requested:
-            return {'available': True, 'threads': {}}
-        state = history = None
-        try:
-            state = open_readonly(self.home / 'state_5.sqlite')
-            history = open_readonly(self.home / 'thread_history_1.sqlite')
-            rows = state.execute('SELECT id,rollout_path,name,title,cwd,archived FROM threads').fetchall()
-            by_id = {row['id']: row for row in rows if valid_id(row['id'])}
-            aliases = {}
-            for row in rows:
-                ids = UUID.findall(text(row['rollout_path']))
-                if ids:
-                    aliases.setdefault(ids[-1], []).append(row)
-            for key in requested:
-                row = by_id.get(key)
-                if row is None and len(aliases.get(key, [])) > 1:
-                    continue  # An ambiguous rollout alias is not a deletion.
-                if row is None and len(aliases.get(key, [])) == 1:
-                    row = aliases[key][0]
-                if row is None:
-                    result['threads'][key] = {'threadId': key, 'visible': False, 'reason': 'deleted'}
-                    continue
-                metadata = {'threadId': row['id'], 'visible': not bool(row['archived']),
-                            'title': text(row['name']) or text(row['title']) or '未命名对话',
-                            'cwd': text(row['cwd']), 'reason': 'archived' if row['archived'] else None}
-                if row['archived']:
-                    result['threads'][key] = metadata
-                    continue
-                ids = UUID.findall(text(row['rollout_path']))
-                actual = ids[-1] if ids else row['id']
-                turns = history.execute('''SELECT turn_id,status,error_json,started_at,completed_at,rollout_ordinal
-                    FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal,started_at,turn_id''', (actual,)).fetchall()
-                if not turns and actual != row['id']:
-                    actual = row['id']
-                    turns = history.execute('''SELECT turn_id,status,error_json,started_at,completed_at,rollout_ordinal
-                        FROM thread_turns WHERE thread_id=? ORDER BY rollout_ordinal,started_at,turn_id''', (actual,)).fetchall()
-                revision = history.execute(f'''SELECT count(*),max(updated_at_ordinal),sum(updated_at_ordinal) FROM thread_items
-                    WHERE thread_id=? AND item_type IN {ITEM_TYPES}''', (actual,)).fetchone()
-                fingerprint = (tuple(tuple(turn) for turn in turns), tuple(revision))
-                cached = self.cache.get(actual)
-                if cached is not None and cached[0] == fingerprint:
-                    public_turns = cached[1]
-                else:
-                    public_turns = self._read_turns(history, actual, turns)
-                    self.cache[actual] = (fingerprint, public_turns)
-                metadata.update(actualThreadId=actual, turns=public_turns, historyAvailable=bool(turns))
-                result['threads'][key] = metadata
-            result['available'] = True
-        except (OSError, sqlite3.Error, ValueError, TypeError):
-            result = {'available': False, 'threads': {}}
-        finally:
-            if state is not None:
-                state.close()
-            if history is not None:
-                history.close()
-        return result
-
-    def _read_turns(self, connection, thread_id, turns):
-        # Large output/diffs stay in Codex until the user expands that item.
-        # reasoning.content and image payloads are never selected.
-        rows = connection.execute(f'''SELECT turn_id,item_id,item_type,created_at_ms,rollout_ordinal,updated_at_ordinal,
-            CASE WHEN item_type='userMessage' THEN (
-              SELECT json_group_array(json_extract(part.value,'$.text'))
-              FROM json_each(json_extract(item_json,'$.content')) part
-              WHERE json_extract(part.value,'$.type') IN ('text','inputText','input_text')) END AS user_texts,
-            CASE WHEN item_type='agentMessage' THEN json_extract(item_json,'$.text') END AS assistant_text,
-            CASE WHEN item_type='agentMessage' THEN json_extract(item_json,'$.phase') END AS phase,
-            CASE WHEN item_type='reasoning' THEN json_extract(item_json,'$.summary') END AS public_summary,
-            CASE WHEN item_type='commandExecution' THEN substr(json_extract(item_json,'$.command'),1,16000) END AS command,
-            CASE WHEN item_type='commandExecution' THEN json_extract(item_json,'$.cwd') END AS cwd,
-            CASE WHEN item_type IN ('commandExecution','fileChange') THEN json_extract(item_json,'$.status') END AS tool_status,
-            CASE WHEN item_type='commandExecution' THEN json_extract(item_json,'$.exitCode') END AS exit_code,
-            CASE WHEN item_type='commandExecution' THEN json_extract(item_json,'$.durationMs') END AS duration_ms,
-            CASE WHEN item_type='commandExecution' THEN length(json_extract(item_json,'$.aggregatedOutput')) END AS output_length,
-            CASE WHEN item_type='fileChange' THEN (
-              SELECT json_group_array(json_object('path',json_extract(change.value,'$.path'),
-                'kind',json_extract(change.value,'$.kind.type'),'movePath',json_extract(change.value,'$.kind.move_path')))
-              FROM json_each(json_extract(item_json,'$.changes')) change) END AS changes
-            FROM thread_items WHERE thread_id=? AND item_type IN {ITEM_TYPES}
-            ORDER BY rollout_ordinal,item_id''', (thread_id,)).fetchall()
-        by_turn = {}
-        for item in rows:
-            by_turn.setdefault(item['turn_id'], []).append(item)
-        result = []
-        for row in turns:
-            if not valid_id(row['turn_id']):
-                continue
-            messages, summaries = [], []
-            for item in by_turn.get(row['turn_id'], []):
-                role, body = None, ''
-                if item['item_type'] == 'userMessage':
-                    values = json.loads(item['user_texts'] or '[]')
-                    body = '\n'.join(value for value in values if isinstance(value, str))
-                    role = 'user'
-                elif item['item_type'] == 'agentMessage' and item['phase'] in ('commentary', 'final_answer', 'final', None):
-                    body, role = text(item['assistant_text']), 'assistant'
-                elif item['item_type'] == 'reasoning' and item['public_summary']:
-                    value = item['public_summary']
-                    try:
-                        value = json.loads(value)
-                    except (ValueError, TypeError):
-                        pass
-                    values = value if isinstance(value, list) else [value]
-                    public = [text(part.get('text')) if isinstance(part, dict) else text(part) for part in values]
-                    summaries.extend(part for part in public if part)
-                    body, role = '\n\n'.join(part for part in public if part), 'summary'
-                elif item['item_type'] in ('commandExecution', 'fileChange'):
-                    changes = json.loads(item['changes'] or '[]')
-                    messages.append({'id': item['item_id'], 'role': 'tool', 'toolType': item['item_type'],
-                        'text': text(item['command']) if item['item_type'] == 'commandExecution' else
-                                '\n'.join(text(change.get('path')) for change in changes),
-                        'command': text(item['command']), 'cwd': text(item['cwd']),
-                        'status': item['tool_status'], 'exitCode': item['exit_code'],
-                        'durationMs': item['duration_ms'], 'outputLength': item['output_length'] or 0,
-                        'changes': changes, 'revision': item['updated_at_ordinal'],
-                        'created': timestamp(item['created_at_ms'], True), 'ordinal': item['rollout_ordinal']})
-                if body and role:
-                    messages.append({'id': item['item_id'], 'role': role, 'text': body,
-                                     'phase': item['phase'] if role == 'assistant' else None,
-                                     'created': timestamp(item['created_at_ms'], True),
-                                     'ordinal': item['rollout_ordinal']})
-            answers = [item['text'] for item in messages if item['role'] == 'assistant']
-            finals = [item['text'] for item in messages if item['role'] == 'assistant' and item['phase'] in ('final_answer', 'final')]
-            error = ''
-            if row['error_json']:
-                try:
-                    value = json.loads(row['error_json'])
-                    error = text(value.get('message')) if isinstance(value, dict) else text(value)
-                except (ValueError, TypeError):
-                    error = text(row['error_json'])
-            result.append({'codexTurnId': row['turn_id'], 'codexOrdinal': row['rollout_ordinal'],
-                           'created': timestamp(row['started_at']),
-                           'status': 'running' if row['status'] in ACTIVE else row['status'],
-                           'prompt': '\n\n'.join(item['text'] for item in messages if item['role'] == 'user'),
-                           'messages': messages, 'summary': '\n\n'.join(part for part in summaries if part),
-                           'output': '\n\n'.join(answers),
-                           'result': '\n\n'.join(finals) or (answers[-1] if answers and row['status'] == 'completed' else ''),
-                           'error': error if row['status'] in ('failed', 'interrupted') else ''})
-        return result
-
-    def read_tool_detail(self, thread_id, item_id):
-        records = self.read([thread_id])
-        record = records.get('threads', {}).get(thread_id)
-        if not record or not record.get('visible'):
-            return {'available': False}
-        connection = None
-        try:
-            connection = open_readonly(self.home / 'thread_history_1.sqlite')
-            row = connection.execute('''SELECT item_type,
-                substr(json_extract(item_json,'$.command'),1,?),
-                substr(json_extract(item_json,'$.aggregatedOutput'),1,?),
-                substr(json_extract(item_json,'$.aggregatedOutput'),-?),
-                length(json_extract(item_json,'$.aggregatedOutput'))
-                FROM thread_items WHERE thread_id=? AND item_id=?
-                  AND item_type IN ('commandExecution','fileChange')''',
-                (MAX_DETAIL_CHARS, MAX_DETAIL_CHARS, MAX_DETAIL_CHARS // 2, record['actualThreadId'], item_id)).fetchone()
-            if row is None:
-                return {'available': False}
-            if row[0] == 'commandExecution':
-                output = text(row[2])
-                truncated = (row[4] or 0) > MAX_DETAIL_CHARS
-                if truncated:
-                    output = output[:MAX_DETAIL_CHARS // 2] + '\n\n…（输出较长，已省略中间部分）…\n\n' + text(row[3])
-                return {'available': True, 'command': text(row[1]), 'output': output, 'truncated': truncated}
-            changes = connection.execute('''SELECT json_extract(change.value,'$.path'),
-                json_extract(change.value,'$.kind.type'),json_extract(change.value,'$.kind.move_path'),
-                json_extract(change.value,'$.diff')
-                FROM thread_items item,json_each(json_extract(item.item_json,'$.changes')) change
-                WHERE item.thread_id=? AND item.item_id=? AND item.item_type='fileChange' ''',
-                (record['actualThreadId'], item_id))
-            result = []
-            for change in changes:
-                diff = text(change[3])
-                result.append({'path': text(change[0]), 'kind': change[1], 'movePath': text(change[2]) or None,
-                               'diff': diff})
-            return {'available': True, 'changes': result, 'truncated': False}
-        except (OSError, sqlite3.Error, ValueError, TypeError):
-            return {'available': False}
-        finally:
-            if connection is not None:
-                connection.close()
-
-
 def legacy_turn_id(chat, turn):
     if valid_id(turn.get('codexTurnId')):
         return turn['codexTurnId']
     key = chat.get('desktopTurnKey')
     if len(chat.get('turns', [])) == 1 and isinstance(key, str):
-        value = key.partition(':')[2]
+        prefix = text(chat.get('threadId')) + ':'
+        value = key[len(prefix):] if key.startswith(prefix) else key.partition(':')[2]
         return value if valid_id(value) else None
     return None
 
 
 def coalesce_conversations(conversations, aliases=None, preferred_id=None):
+    chats, redirects, _ = _combine_conversations(conversations, aliases, preferred_id)
+    return chats, redirects
+
+
+def _combine_conversations(conversations, aliases=None, preferred_id=None):
+    """Track structural changes directly so a poll needs no copy of history."""
     aliases = aliases or {}
     groups, output, redirects = {}, [], {}
+    changed = False
     for chat in conversations:
         thread = chat.get('threadId')
         key = aliases.get(thread, thread)
@@ -314,9 +96,11 @@ def coalesce_conversations(conversations, aliases=None, preferred_id=None):
             redirects[chat['id']] = chosen['id']
             for turn in chat.get('turns', []):
                 key = legacy_turn_id(chat, turn)
-                if key:
+                if key and turn.get('codexTurnId') != key:
                     turn['codexTurnId'] = key
+                    changed = True
                 if key and key in known:
+                    changed = True
                     previous = known[key]
                     if len(text(turn.get('output'))) > len(text(previous.get('output'))):
                         previous.update(turn)
@@ -324,49 +108,109 @@ def coalesce_conversations(conversations, aliases=None, preferred_id=None):
                     merged.append(turn)
                     if key:
                         known[key] = turn
-        chosen['threadId'] = thread
-        chosen['turns'] = merged
-        chosen.pop('desktopTurnKey', None)
+        if (len(entries) != 1 or chosen.get('threadId') != thread or 'desktopTurnKey' in chosen
+                or 'turns' not in chosen or len(merged) != len(chosen['turns'])):
+            chosen['threadId'] = thread
+            chosen['turns'] = merged
+            chosen.pop('desktopTurnKey', None)
+            changed = True
         output.append(chosen)
     output.sort(key=lambda chat: chat.get('created', ''))
-    return output, redirects
+    changed |= any(old is not new for old, new in zip(conversations, output))
+    return output, redirects, changed
+
+
+def _apply_fields(target, values):
+    """Copy only changed mutable fields. The reader's cache belongs to its worker."""
+    changed = False
+    for key, value in values.items():
+        if key not in target or target[key] != value:
+            target[key] = deepcopy(value) if isinstance(value, (list, dict)) else value
+            changed = True
+    return changed
+
+
+def _project_turn(turn, incoming, live):
+    """Protect streamed text while the same turn is still being indexed."""
+    if not incoming['messages'] and turn.get('messages'):
+        return {key: value for key, value in incoming.items()
+                if key not in ('messages', 'prompt', 'output', 'result', 'summary')}
+    # A terminal status and the user item can both land before the reply.
+    # Preserve a locally delivered reply across polls after the worker stops.
+    waiting_for_reply = (not incoming.get('output') and (turn.get('output') or turn.get('result'))
+                         and (live or not any(item.get('role') == 'assistant'
+                                              for item in (turn.get('messages') or ()))))
+    if waiting_for_reply or (live and incoming.get('status') in ACTIVE):
+        values = dict(incoming)
+        for key in ('prompt', 'output', 'summary', 'result'):
+            previous = text(turn.get(key))
+            if previous and previous.startswith(text(values.get(key))):
+                values.pop(key, None)
+        return values
+    return incoming
+
+
+def _display_messages(turn):
+    """Include public output that arrived before the corresponding item."""
+    messages = turn.get('messages')
+    output = turn.get('output') or turn.get('result')
+    if not messages or not output:
+        return messages
+    if turn.get('status') != 'running':
+        if any(item.get('role') == 'assistant' for item in messages):
+            return messages
+        return [*messages, {'role': 'assistant', 'text': output, 'phase': 'final_answer'}]
+    indexed = '\n\n'.join(item['text'] for item in messages if item.get('role') == 'assistant')
+    if not output.startswith(indexed) or output == indexed:
+        return messages
+    suffix = output[len(indexed):]
+    if messages[-1].get('role') == 'assistant' and not suffix.startswith('\n\n'):
+        return [*messages[:-1], dict(messages[-1], text=messages[-1]['text'] + suffix)]
+    return [*messages, {'role': 'assistant', 'text': suffix.lstrip('\n'), 'phase': 'commentary'}]
 
 
 def merge_thread(chat, record, running_turn=None):
-    before = deepcopy(chat)
-    chat['threadId'] = record['threadId']
-    chat['codexHidden'] = not record['visible']
-    chat['codexHiddenReason'] = record.get('reason')
+    fields = {'threadId': record['threadId'], 'codexHidden': not record['visible'],
+              'codexHiddenReason': record.get('reason')}
     if record['visible']:
-        chat['title'] = ('Codex同步 · ' if chat.get('desktopSync') else '') + record['title']
-        chat['cwd'] = record['cwd'] or chat.get('cwd', '')
+        fields['title'] = ('Codex同步 · ' if chat.get('desktopSync') else '') + record['title']
+        fields['cwd'] = record['cwd'] or chat.get('cwd', '')
+    changed = _apply_fields(chat, fields)
     if record.get('historyAvailable'):
         old = chat.get('turns', [])
         by_id = {turn.get('codexTurnId'): turn for turn in old if turn.get('codexTurnId')}
+        # Alias coalescing can have retained another copy of the same turn.
+        # Future stream events still update this exact object.
+        if running_turn is not None and running_turn.get('codexTurnId'):
+            by_id[running_turn['codexTurnId']] = running_turn
         remaining = [turn for turn in old if not turn.get('codexTurnId')]
         ordered = []
-        prompt_counts = Counter(turn['prompt'] for turn in record['turns'])
+        prompt_counts = Counter(turn['prompt'] for turn in record['turns']) if remaining else {}
         for incoming in record['turns']:
-            turn = by_id.get(incoming['codexTurnId'])
-            if turn is None and prompt_counts[incoming['prompt']] == 1:
+            turn = by_id.pop(incoming['codexTurnId'], None)
+            if turn is None and remaining and prompt_counts[incoming['prompt']] == 1:
                 turn = next((value for value in remaining if value.get('prompt') == incoming['prompt']), None)
                 if turn is not None:
                     remaining.remove(turn)
             turn = turn if turn is not None else {'events': []}
-            # Projection can lag a newly created turn; do not erase text that
-            # the Desktop stream has already delivered for that same turn.
-            values = deepcopy(incoming)
-            if not incoming['messages'] and turn.get('messages'):
-                for key in ('messages', 'prompt', 'output', 'result', 'summary'):
-                    values[key] = turn.get(key, values[key])
-            turn.update(values)
+            values = _project_turn(turn, incoming, turn is running_turn)
+            changed |= _apply_fields(turn, values)
             ordered.append(turn)
         ordered.extend(remaining)
+        # A notification or a fast local turn may arrive after this snapshot
+        # was taken. Only the index supplies codexOrdinal and messages. Once
+        # seen there, a turn absent from a later projection stays removed.
+        if by_id:
+            ordered.extend(turn for turn in by_id.values()
+                           if 'codexOrdinal' not in turn and 'messages' not in turn)
         if running_turn is not None and not any(turn is running_turn for turn in ordered):
             ordered.append(running_turn)
-        chat['turns'] = ordered
-        chat['codexHistoryVersion'] = 1
-    return before != chat
+        if ('turns' not in chat or len(ordered) != len(old)
+                or any(a is not b for a, b in zip(ordered, old))):
+            chat['turns'] = ordered
+            changed = True
+        changed |= _apply_fields(chat, {'codexHistoryVersion': 1})
+    return changed
 
 
 def make_controller_class(original_class, *, home=None, background=True, reader_factory=None):
@@ -450,11 +294,10 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             self._history_backup_done = True
 
         def _coalesce(self, aliases=None):
-            before = deepcopy(self.store.conversations)
             preferred = self.running_chat or self.active
-            chats, redirects = coalesce_conversations(self.store.conversations, aliases,
-                                                       preferred['id'] if preferred else None)
-            if chats != before:
+            chats, redirects, changed = _combine_conversations(
+                self.store.conversations, aliases, preferred['id'] if preferred else None)
+            if changed:
                 self._backup_history()
                 self.store.conversations = chats
                 self._history_redirects.update(redirects)
@@ -462,6 +305,7 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
                     selected = redirects.get(self.active['id'], self.active['id'])
                     self.active = next((chat for chat in chats if chat['id'] == selected), None)
                 self.dirty = True
+            return changed
 
         def refresh_list(self):
             from PySide6.QtCore import Qt
@@ -509,6 +353,14 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             if self._active_removed and self.active is None:
                 self.pet.say('这段对话已在 Codex 中移除，请先选择或新建对话。')
                 return
+            # The engine otherwise reuses sessions when both thread IDs are
+            # empty, including after a failed start in a different folder.
+            if not self.busy and not self.closing and self.worker is not None and not self.worker.isRunning():
+                previous = getattr(self.worker, 'session', None)
+                if previous is not None and (not valid_id(previous.thread_id)
+                        or self.active and str(previous.cwd) != str(self.active.get('cwd'))):
+                    previous.close()
+                    self.worker.session = None
             super().submit(prompt)
 
         def receive(self, kind, value):
@@ -657,6 +509,16 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
                 self._render_signature = None
                 self.render()
 
+        def _release_hidden_details(self):
+            # Keep expansion choices, not the command outputs and full diffs
+            # of collapsed tools, closed groups or other conversations.
+            sync = getattr(self, 'conversation_sync', None)
+            for token in list(self._tool_details):
+                if token not in self._expanded_tools or token not in self._tool_targets:
+                    del self._tool_details[token]
+                    if sync is not None:
+                        sync.cancel_tool_detail(token)
+
         def _tool_html(self, thread_id, message, requests):
             token = tool_token(thread_id, text(message.get('id')))
             key = (thread_id, message['id'], message.get('revision'))
@@ -758,19 +620,24 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
                 self._render_html = None
                 self._summary_targets = set()
                 self._tool_targets = {}
+                self._release_hidden_details()
                 self._group_targets = set()
                 self._history_anchor = None
                 self._file_targets = {}
                 if self.file_views is not None:
                     self.file_views.sync({})
                 return super().render()
-            displayed = [(turn.get('messages'), turn.get('status'), turn.get('error'),
+            displayed = [(_display_messages(turn), turn.get('status'), turn.get('error'),
                           turn.get('prompt') if not turn.get('messages') else None,
                           turn.get('summary') if not turn.get('messages') else None,
                           turn.get('events') if not turn.get('messages') else None,
                           turn.get('output') if not turn.get('messages') else None,
                           turn.get('result') if not turn.get('messages') else None) for turn in chat['turns']]
-            signature = hashlib.sha256(json.dumps(displayed, ensure_ascii=False, sort_keys=True).encode('utf-8')).digest()
+            # A rollout alias may become a logical ID without a text change.
+            # Rebuild the links so they address the new conversation.
+            thread_key = chat.get('threadId') or chat['id']
+            signature = hashlib.sha256(json.dumps((thread_key, displayed), ensure_ascii=False,
+                                                    sort_keys=True).encode('utf-8')).digest()
             self.window.path_label.setText('任务文件夹：' + chat.get('cwd', ''))
             if self._render_key != chat['id']:
                 self._history_anchor = None
@@ -785,9 +652,8 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
             self._summary_targets = set()
             self._group_targets = set()
             self._file_targets = {}
-            thread_key = chat.get('threadId') or chat['id']
             for turn_index, turn in enumerate(chat['turns']):
-                messages = turn.get('messages')
+                messages = displayed[turn_index][0]
                 if messages:
                     for entries in timeline_groups(messages):
                         message = entries[0]
@@ -814,6 +680,7 @@ def make_controller_class(original_class, *, home=None, background=True, reader_
                         content.append(block('白龙 · 回复', body))
                 if turn.get('status') in ('failed', 'interrupted') and turn.get('error'):
                     content.append(block('本轮未完成', text(turn['error'])))
+            self._release_hidden_details()
             bar = self.window.view.verticalScrollBar()
             near_bottom = bar.value() >= bar.maximum() - 20
             if self._history_anchor is None and not self._opening_history and self._render_key == chat['id']:
@@ -937,6 +804,11 @@ class ConversationSync:
         else:
             self.detail_futures[token] = (key, self.executor.submit(self.reader.read_tool_detail, key[0], key[1]))
 
+    def cancel_tool_detail(self, token):
+        pending = self.detail_futures.pop(token, None)
+        if pending:
+            pending[1].cancel()
+
     def apply(self, snapshot):
         if self.closed or not snapshot.get('available'):
             self.available = False
@@ -946,11 +818,10 @@ class ConversationSync:
         controller = self.controller
         records = snapshot['threads']
         aliases = {key: record['threadId'] for key, record in records.items()}
-        controller._coalesce(aliases)
-        changed = False
+        changed = controller._coalesce(aliases)
+        by_id = {record['threadId']: record for record in records.values()}
         for chat in controller.store.conversations:
-            record = records.get(chat.get('threadId')) or next((value for value in records.values()
-                        if value['threadId'] == chat.get('threadId')), None)
+            record = records.get(chat.get('threadId')) or by_id.get(chat.get('threadId'))
             if record is None:
                 continue
             if chat.get('codexHistoryVersion') != 1:
@@ -964,6 +835,8 @@ class ConversationSync:
     def close(self):
         self.closed = True
         self.timer.stop()
+        for token in list(self.detail_futures):
+            self.cancel_tool_detail(token)
         if self.executor is not None:
             self.executor.shutdown(wait=False, cancel_futures=True)
 
@@ -1005,9 +878,10 @@ def notification_history(self, snapshot, record):
         turn = {'codexTurnId': turn_id, 'prompt': '', 'created': timestamp(snapshot['started']),
                 'status': 'running', 'output': '', 'result': '', 'events': []}
         chat['turns'].append(turn)
-    if not turn.get('messages'):
-        turn.update(output=snapshot['final'], result=snapshot['final'],
-                    status='running' if snapshot['status'] in ACTIVE else snapshot['status'])
+    if not any(item.get('role') == 'assistant' for item in (turn.get('messages') or ())):
+        if snapshot['final']:
+            turn.update(output=snapshot['final'], result=snapshot['final'])
+        turn['status'] = 'running' if snapshot['status'] in ACTIVE else snapshot['status']
     record.update(chat_id=chat['id'], chat=chat, turn=turn,
                   seen={tuple(value) for value in turn.get('syncNotices', [])},
                   repeat_times=turn.get('syncRepeatTimes', {}))

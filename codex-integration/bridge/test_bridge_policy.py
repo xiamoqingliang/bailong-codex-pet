@@ -33,6 +33,29 @@ class FullModeTests(unittest.TestCase):
         self.state.pop("overlayOpen")
         self.assertFalse(policy.full_mode_visible(self.state))
 
+    def test_config_read_failure_and_recovery_do_not_reset_manual_exit_or_retry(self):
+        from bridge_supervisor import read_observation, WorkerPolicy
+        import time
+        path = self.config.with_name('synthetic-state.json')
+        path.write_text(json.dumps(dict(self.state, pid=101, overlayHwnd=123)), encoding='utf-8')
+        for exit_code in (0, 1):
+            with self.subTest(exit_code=exit_code):
+                worker = WorkerPolicy()
+                worker.observe(read_observation(path, time.time()))
+                self.assertTrue(worker.should_launch(0))
+                generation = worker.started()
+                worker.exited(exit_code, 1, generation)
+                with patch.object(policy, 'CONFIG_CACHE_SECONDS', 0), patch.object(
+                        Path, 'read_text', side_effect=PermissionError):
+                    failed = read_observation(path, time.time())
+                    self.assertFalse(failed.selection_known)
+                    self.assertFalse(failed.visible)
+                    worker.observe(failed)
+                worker.observe(read_observation(path, time.time()))
+                self.assertEqual(worker.generation, generation)
+                self.assertFalse(worker.should_launch(2))
+                self.assertEqual(worker.should_launch(31), bool(exit_code))
+
     def test_none_retains_id_but_disables_companion(self):
         self.state["nativePetVisible"] = False
         self.assertFalse(policy.full_mode_selected(self.state))

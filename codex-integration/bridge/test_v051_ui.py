@@ -1290,10 +1290,97 @@ class V051EngineTests(unittest.TestCase):
             self.assertEqual(pet._quota_hide_timer.interval(), 8000)
             self.assertTrue(pet.worker.cancel.is_set())
             pet.worker.ready.emit([{'name': '过期结果', 'remaining': 61, 'resetsAt': None}])
-            self.assertIn('与 Codex 连接失败', text)
+            self.assertTrue(pet.quota_panel.isVisible())
+            self.assertEqual(text, '\n'.join(label.text() for label in pet.quota_panel.scroll.widget().findChildren(QLabel)))
             pet._quota_hide_timer.timeout.emit()
             self.assertFalse(pet.quota_panel.isVisible())
             pet.worker = None
+
+    def test_quota_preview_supersedes_result_but_releases_query_and_notices(self):
+        pet = self.pet
+        for outcome in ('timeout', 'ready', 'failed'):
+            with self.subTest(outcome=outcome), self.quota_query() as worker:
+                pet.preview_idle(pet.idles[0])
+                self.assertNotEqual(pet.generation, pet.quota_generation)
+                pet.task_progress('进展', '等待显示', lambda: None)
+                if outcome == 'timeout':
+                    pet._quota_connect_timer.timeout.emit()
+                    self.assertTrue(worker.cancel.is_set())
+                elif outcome == 'ready':
+                    worker.ready.emit([])
+                else:
+                    worker.failed.emit('模拟失败')
+                self.assertFalse(pet._quota_connect_timer.isActive())
+                self.assertFalse(pet.quota_inflight)
+                self.assertFalse(pet._quota_lease())
+                self.assertFalse(pet.quota_panel.isVisible())
+                self.assertFalse(pet.bubble.isVisible())
+                pet._flush_notices()
+                self.assertTrue(pet.notification_bubble.isVisible())
+
+    def test_superseded_query_releases_settings_notice_and_keeps_new_speech(self):
+        pet = self.pet
+        with self.quota_query() as worker:
+            pet.show_settings()
+            pet.task_progress('进展', '设置期间的提示', lambda: None)
+            pet.show_settings()
+            self.app.processEvents()
+            self.assertEqual(pet.window_policy().pending[0], 'notice')
+            pet.preview_idle(pet.idles[0])
+            pet.say('新的互动台词', 4000)
+            worker.failed.emit('旧结果')
+            self.app.processEvents()
+            self.assertIsNone(pet.window_policy().pending)
+            self.assertTrue(pet.notification_bubble.isVisible())
+            self.assertTrue(pet.bubble.isVisible())
+            self.assertTrue(pet.bubble_timer.isActive())
+
+    def test_quota_queued_reply_cannot_finish_replacement_worker(self):
+        from threading import Thread
+        pet = self.pet
+        for name, value in (('ready', []), ('failed', '旧请求失败')):
+            with self.subTest(signal=name), self.quota_query() as old:
+                # Enqueue a cross-thread reply before cancellation. Qt can
+                # still deliver it after the user starts another query.
+                thread = Thread(target=getattr(old, name).emit, args=(value,))
+                thread.start()
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertTrue(pet.quota_inflight)
+                pet.dismiss_quota()
+                pet.quota()
+                self.assertIsNot(pet.worker, old)
+                self.app.processEvents()
+                self.assertTrue(pet.quota_inflight)
+                self.assertTrue(pet._quota_connect_timer.isActive())
+                self.assertTrue(pet.bubble.isVisible())
+                pet.worker.ready.emit([])
+                self.assertFalse(pet.quota_inflight)
+                self.assertTrue(pet._quota_hide_timer.isActive())
+
+    def test_quota_repeated_click_and_hidden_dismissal_keep_worker_lifetime_bounded(self):
+        pet = self.pet
+        with self.quota_query() as worker:
+            timer_id = pet._quota_connect_timer.timerId()
+            pet.quota()
+            self.assertIs(pet.worker, worker)
+            self.assertEqual(pet._quota_connect_timer.timerId(), timer_id)
+            pet.quota_panel.hide()
+            pet.dismiss_quota()
+            self.assertTrue(worker.cancel.is_set())
+            self.assertFalse(pet.quota_inflight)
+            self.assertFalse(pet._quota_connect_timer.isActive())
+
+    def test_quota_deferred_completion_plays_sound_and_animation_once(self):
+        pet = self.pet
+        with self.quota_query(), patch.object(pet, 'play_click_sound') as sound, patch.object(pet, 'play') as play:
+            pet.task_completed('只提示一次', lambda: None)
+            pet.dismiss_quota()
+            pet._flush_notices()
+            sound.assert_called_once()
+            self.assertEqual(sum(call.args[1] == 'task-celebration' for call in play.call_args_list), 1)
+            self.assertEqual(pet.notification_bubble.result_view.toPlainText(), '只提示一次')
+            self.assertEqual(pet._notification_timer.interval(), 20000)
 
     def test_quota_keeps_original_query_speech_without_starting_real_query(self):
         from PySide6.QtCore import QObject, Signal

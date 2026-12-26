@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import stat
 import struct
 import subprocess
@@ -32,10 +33,10 @@ DESKTOP_KEYS = ("selected-avatar-id", "avatar-overlay-pet-visible")
 UNINSTALL_MARKER = "uninstall.request"
 REQUIRED_BRIDGE_FILES = (
     "bridge_loader.py bridge_pet.py pet_lifecycle.py bridge_policy.py bridge_supervisor.py "
-    "bailong_toolbar.py activity_cards.py activity_runtime.py activity_source.py "
+    "bailong_toolbar.py activity_cards.py activity_runtime.py activity_source.py animation_stream.py "
     "activity_ui_hints.ps1 codex_observer.ps1 native_mini_control.ps1 native_menu_shield.cs "
     "native_overlay_mask.py native_visibility.py desktop_ipc.py desktop_chat_adapter.py "
-    "desktop_chat_link.py desktop_chat_window.py desktop_chat_window.ps1 "
+    "desktop_chat_link.py desktop_chat_window.py desktop_chat_window.ps1 conversation_index.py "
     "conversation_sync.py chat_ui_style.py file_diff.py detached_launcher.py asset_source.py bridge-config.json "
     "bailong_theme.py bailong_settings.py dock_controls.py v051_behavior.py companion_layout.py window_policy.py ui_motion.py quota_panel.py"
 ).split()
@@ -47,6 +48,10 @@ class InstallError(RuntimeError):
 
 class ActivationError(InstallError):
     """Registration succeeded, but the companion did not confirm startup."""
+
+
+class InstallBusyError(InstallError):
+    """Another installer is updating this user's registration."""
 
 
 def error_details(error: Exception) -> dict:
@@ -405,19 +410,16 @@ def validate_package(root: Path):
                      "runtime/python313.dll", "runtime/DLLs/_sqlite3.pyd",
                      "_internal/Qt6Core.dll", "_internal/PySide6/QtCore.cp313-win_amd64.pyd",
                      "_internal/PIL/_imaging.cp313-win_amd64.pyd", "_internal/PIL/_webp.cp313-win_amd64.pyd",
-                     "codex-integration/bridge/bridge_supervisor.py", "codex-integration/bridge/bridge_pet.py",
-                     "codex-integration/bridge/bridge-config.json", "outputs/白龙桌宠素材/素材清单.json", "tools/ffmpeg.exe")
+                     "outputs/白龙桌宠素材/素材清单.json", "tools/ffmpeg.exe")
     required += tuple("codex-integration/bridge/" + name for name in REQUIRED_BRIDGE_FILES)
     for relative in required:
         path = safe_path(root / relative)
         if not path.is_file():
             raise InstallError("安装包不完整，请完整解压后再运行唯一安装入口。")
     try:
-        import importlib.util
-        spec = importlib.util.spec_from_file_location('package_webm_assets', root / 'codex-integration/bridge/asset_source.py')
-        validator = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(validator)
-        validator.validate_webm_assets(root)
+        # Run the source directly so --check never creates a bridge bytecode cache.
+        validator = runpy.run_path(str(root / 'codex-integration/bridge/asset_source.py'))
+        validator['validate_webm_assets'](root)
     except (OSError, ValueError, TypeError) as error:
         raise InstallError('透明 WebM 动画或解码器不完整，请重新完整解压。') from error
     entry = root / "codex-integration/full-entry"
@@ -426,7 +428,8 @@ def validate_package(root: Path):
         value = json.loads(manifest.decode("utf-8-sig"))
     except (ValueError, AttributeError, UnicodeError) as error:
         raise InstallError("白龙入口清单无效。") from error
-    if (value.get("displayName") != "白龙完整版" or value.get("spriteVersionNumber") != 1
+    if (not isinstance(value, dict) or value.get("displayName") != "白龙完整版"
+            or type(value.get("spriteVersionNumber")) is not int or value["spriteVersionNumber"] != 1
             or value.get("spritesheetPath") != "spritesheet.webp"):
         raise InstallError("白龙入口清单与完整版不符。")
     image = read_small(entry / "spritesheet.webp", 32 * 1024 * 1024)
@@ -621,8 +624,21 @@ def install(root: Path, user_home: Path, startup_dir: Path, *, check=False, runt
     root, user_home, startup_dir = map(safe_path, (root, user_home, startup_dir))
     if root == user_home or root == startup_dir:
         raise InstallError("安装包目录不能与用户配置目录重合。")
+    home = safe_path(user_home / ".codex")
+    # Different extracted packages share the same config, startup and receipt.
+    # Exclude other writers before reading any of those files, through rollback.
+    guard = InstallGuard(home.resolve()) if not check and os.name == "nt" else None
+    try:
+        if guard is not None and not guard.acquired:
+            raise InstallBusyError("另一个白龙安装程序正在更新此用户的设置，请等待安装结束后再试。")
+        return _install(root, home, startup_dir, check=check, runtime=runtime)
+    finally:
+        if guard is not None:
+            guard.close()
+
+
+def _install(root: Path, home: Path, startup_dir: Path, *, check, runtime):
     manifest, image = validate_package(root)
-    home = user_home / ".codex"
     config_path = home / "config.toml"
     before_config = read_small(config_path)
     parsed = tomllib.loads((before_config or b"").decode("utf-8-sig"))
@@ -670,11 +686,10 @@ def install(root: Path, user_home: Path, startup_dir: Path, *, check=False, runt
         return result
     backup = home / "pet-install-backups/bailong-full" / (datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:8])
     written = []
-    removed_marker = False
     try:
         for index, path in enumerate(changed):
             if read_small(path, 32 * 1024 * 1024) != originals[path]:
-                raise InstallError("安装时文件已变化，已停止并恢复本次写入。")
+                raise InstallError("安装时文件已变化，已停止安装。")
             if originals[path] is not None:
                 atomic_write(backup / f"{index}-{path.name}", originals[path])
             atomic_write(path, targets[path])
@@ -682,17 +697,28 @@ def install(root: Path, user_home: Path, startup_dir: Path, *, check=False, runt
         if read_small(uninstall_marker, 65536) != old_marker:
             raise InstallError("检测到同时进行的卸载，已取消本次安装。")
         if old_marker is not None:
+            # Last operation of registration. Activation failures keep registration.
             uninstall_marker.unlink()
-            removed_marker = True
-    except Exception:
+    except Exception as cause:
+        unrestored = []
         for path in reversed(written):
-            if read_small(path, 32 * 1024 * 1024) == targets[path]:
+            name = f"{path.parent.name}/{path.name}" if path.parent.parent == home / "pets" else path.name
+            try:
+                current = read_small(path, 32 * 1024 * 1024)
+                if current == originals[path]:
+                    continue
+                if current != targets[path]:
+                    unrestored.append(f"{name}（已被其他程序修改）")
+                    continue
                 if originals[path] is None:
                     path.unlink()
                 else:
                     atomic_write(path, originals[path])
-        if removed_marker and not uninstall_marker.exists():
-            atomic_write(uninstall_marker, old_marker)
+            except Exception as error:
+                unrestored.append(f"{name}（{type(error).__name__}）")
+        if unrestored:
+            raise InstallError(describe_error(cause) + "\n安装回滚不完整，以下文件未恢复："
+                               + "、".join(unrestored) + "。") from cause
         raise
     try:
         result["activation"] = activate(root, old, runtime or WindowsRuntime())
@@ -710,23 +736,36 @@ def current_startup():
     return Path(buffer.value)
 
 
-class ActivationGuard:
-    """Suppress duplicate hidden migration waiters for the same extracted package."""
+class _NamedGuard:
+    """Use the lifetime of a named kernel object; never wait on another process."""
     def __init__(self, root):
         self.api = ctypes.WinDLL("kernel32", use_last_error=True)
         self.api.CreateMutexW.argtypes = (ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR)
         self.api.CreateMutexW.restype = wintypes.HANDLE
         self.api.CloseHandle.argtypes = (wintypes.HANDLE,)
         suffix = hashlib.sha256(os.path.normcase(str(root)).encode("utf-8")).hexdigest()[:24]
-        self.handle = self.api.CreateMutexW(None, False, "Local\\BailongCompactInstall-" + suffix)
+        ctypes.set_last_error(0)
+        self.handle = self.api.CreateMutexW(None, False, self.prefix + suffix)
         self.acquired = bool(self.handle) and ctypes.get_last_error() != 183
         if not self.handle:
-            raise InstallError("无法创建安装迁移状态。")
+            raise InstallError(self.failure_message)
 
     def close(self):
         if self.handle:
             self.api.CloseHandle(self.handle)
             self.handle = None
+
+
+class InstallGuard(_NamedGuard):
+    """One registration transaction per profile, even across Windows sessions."""
+    prefix = "Global\\BailongCompactRegistration-"
+    failure_message = "无法创建白龙安装互斥锁，未修改用户设置。"
+
+
+class ActivationGuard(_NamedGuard):
+    """Suppress duplicate hidden migration waiters for the same extracted package."""
+    prefix = "Local\\BailongCompactInstall-"
+    failure_message = "无法创建安装迁移状态。"
 
 
 def main():
@@ -776,7 +815,8 @@ def main():
             print("请保留此解压目录。删除前先运行“一键卸载白龙.cmd”，等待卸载窗口结束。")
         return 0
     except Exception as error:
-        report_failure(root, error, finish=options.finish, persist=not options.check)
+        report_failure(root, error, finish=options.finish,
+                       persist=not options.check and not isinstance(error, InstallBusyError))
         return 1
 
 

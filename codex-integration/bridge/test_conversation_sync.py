@@ -7,10 +7,12 @@ import sqlite3
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from conversation_sync import (ConversationReader, coalesce_conversations, merge_thread,
                                make_controller_class, notification_history, excluded_thread_ids,
-                               tool_token, MAX_DETAIL_CHARS, ConversationSync, timeline_groups)
+                               tool_token, MAX_DETAIL_CHARS, ConversationSync, timeline_groups,
+                               _display_messages)
 
 
 class DatabaseFixture:
@@ -134,6 +136,61 @@ class ReaderTests(unittest.TestCase):
         messages = self.reader.read(['thread-1'])['threads']['thread-1']['turns'][0]['messages']
         self.assertEqual(messages[1]['text'], '更新后的进展')
 
+    def test_reindex_replacing_an_item_with_the_same_ordinals_invalidates_cache(self):
+        self.fixture.turn()
+        self.fixture.agent('first', '旧回复', 1)
+        self.reader.read(['thread-1'])
+        self.fixture.write(self.fixture.history, 'DELETE FROM thread_items')
+        self.fixture.agent('second', '新回复', 1)
+        message = self.reader.read(['thread-1'])['threads']['thread-1']['turns'][0]['messages'][0]
+        self.assertEqual((message['id'], message['text']), ('second', '新回复'))
+
+    def test_malformed_or_unrecognized_items_are_isolated_to_their_thread(self):
+        self.fixture.turn()
+        self.fixture.item('user', {'type': 'userMessage', 'content': [
+            'unsupported', None, {'type': 'text', 'text': '公开问题'}]}, 1)
+        self.fixture.item('file', {'type': 'fileChange', 'changes': [
+            'unsupported', {'path': 'demo.py', 'diff': 'content'}]}, 2)
+        self.fixture.thread('bad')
+        self.fixture.turn(thread='bad')
+        self.fixture.agent('bad-item', 'unreadable', 1, thread='bad')
+        self.fixture.write(self.fixture.history, "UPDATE thread_items SET item_json='{' WHERE thread_id='bad'")
+        result = self.reader.read(['bad', 'thread-1'])
+        self.assertTrue(result['available'])
+        self.assertTrue(result['threads']['bad']['historyIncomplete'])
+        self.assertEqual(result['threads']['thread-1']['turns'][0]['prompt'], '公开问题')
+        detail = self.reader.read_tool_detail('thread-1', 'file')
+        self.assertEqual([change['diff'] for change in detail['changes']], ['content'])
+
+    def test_invalid_turn_id_cannot_erase_confirmed_history(self):
+        self.fixture.turn()
+        self.fixture.turn(key='invalid id', ordinal=2)
+        record = self.reader.read(['thread-1'])['threads']['thread-1']
+        self.assertFalse(record['historyAvailable'])
+        chat = {'turns': [{'codexTurnId': 'prior', 'output': '保留'}]}
+        merge_thread(chat, record)
+        self.assertEqual(chat['turns'][0]['output'], '保留')
+
+    def test_a_rollout_path_cannot_redirect_to_an_archived_thread(self):
+        archived = '12345678-1234-1234-1234-123456789abc'
+        self.fixture.thread(archived)
+        self.fixture.turn(thread=archived)
+        self.fixture.agent('a1', 'archived-reply', 1, thread=archived)
+        self.fixture.write(self.fixture.history, '''INSERT INTO thread_items VALUES(
+            ?, 'turn-1', 'cmd-1', 'commandExecution', 1, 2, 2, ?)''',
+            (archived, json.dumps({'aggregatedOutput': 'archived-output'})))
+        self.fixture.write(self.fixture.state, 'UPDATE threads SET archived=1 WHERE id=?', (archived,))
+        self.fixture.thread('thread-1', archived)
+        for has_direct_history in (False, True):
+            if has_direct_history:
+                self.fixture.turn()
+                self.fixture.agent('a1', 'own-reply', 1)
+            record = self.reader.read(['thread-1'])['threads']['thread-1']
+            self.assertEqual(record['actualThreadId'], 'thread-1')
+            self.assertEqual(record['historyAvailable'], has_direct_history)
+            self.assertNotIn('archived-reply', json.dumps(record))
+            self.assertFalse(self.reader.read_tool_detail('thread-1', 'cmd-1')['available'])
+
     def test_commands_and_file_edits_share_message_order_and_details_are_lazy(self):
         self.fixture.turn()
         self.fixture.user('u1', '执行并修复', 1)
@@ -221,9 +278,141 @@ class ReaderTests(unittest.TestCase):
         result = self.reader.read([actual])
         self.assertTrue(result['available'])
         self.assertNotIn(actual, result['threads'])
+        self.fixture.turn(thread=actual)
+        for record in self.reader.read(['logical-one', 'logical-two'])['threads'].values():
+            self.assertFalse(record['historyAvailable'])
+
+    def test_detail_lookup_never_rebuilds_history_or_bypasses_visibility(self):
+        actual = '12345678-1234-1234-1234-123456789abc'
+        self.fixture.thread('thread-1', actual)
+        self.fixture.turn()
+        self.fixture.command(output='detail')
+        with patch.object(self.reader, '_read_turns', side_effect=AssertionError('unexpected full read')):
+            self.assertEqual(self.reader.read_tool_detail(actual, 'cmd-1')['output'], 'detail')
+            self.fixture.thread('second', actual)
+            self.assertFalse(self.reader.read_tool_detail(actual, 'cmd-1')['available'])
+            self.fixture.write(self.fixture.state, 'UPDATE threads SET archived=1')
+            self.assertFalse(self.reader.read_tool_detail('thread-1', 'cmd-1')['available'])
+
+    def test_cache_drops_archived_threads_after_success_but_not_read_failure(self):
+        self.fixture.turn()
+        self.fixture.agent('a', 'answer', 2)
+        self.reader.read(['thread-1'])
+        with patch('conversation_index.open_readonly', side_effect=sqlite3.OperationalError):
+            self.assertFalse(self.reader.read(['thread-1'])['available'])
+        self.assertIn('thread-1', self.reader.cache)
+        self.fixture.write(self.fixture.state, 'UPDATE threads SET archived=1')
+        self.assertTrue(self.reader.read(['thread-1'])['available'])
+        self.assertFalse(self.reader.cache)
+
+    def test_direct_lookups_use_the_id_index_and_batch_large_lists(self):
+        queries = []
+        from conversation_index import open_readonly
+        def traced(path):
+            db = open_readonly(path)
+            if path == self.fixture.state:
+                db.set_trace_callback(queries.append)
+            return db
+        with patch('conversation_index.open_readonly', side_effect=traced):
+            result = self.reader.read([f'thread-{i}' for i in range(1100)])
+        self.assertEqual(len(result['threads']), 1100)
+        self.assertTrue(result['threads']['thread-1']['visible'])
+        self.assertTrue(all('WHERE id IN' in query for query in queries if 'FROM threads' in query))
 
 
 class MergeTests(unittest.TestCase):
+    def test_notification_survives_old_snapshot_only_until_first_indexed(self):
+        prior = {'codexTurnId': 'prior', 'codexOrdinal': 1, 'prompt': 'p', 'messages': []}
+        snapshot = {'threadId': 'thread', 'title': 'T', 'cwd': '.', 'visible': True,
+                    'historyAvailable': True, 'turns': [prior]}
+        chat = {'id': 'chat', 'threadId': 'thread', 'desktopSync': True, 'turns': []}
+        merge_thread(chat, snapshot)
+        controller = SimpleNamespace(store=SimpleNamespace(conversations=[chat]), refresh_list=lambda: None,
+                                     conversation_sync=SimpleNamespace(request=lambda: merge_thread(chat, snapshot)))
+        sync = SimpleNamespace(pet=SimpleNamespace(chat_controller=lambda: controller))
+        record = {}
+        notification_history(sync, {'thread': 'thread', 'turn': 'fresh', 'started': 1800000000,
+                                    'status': 'completed', 'final': '新回复'}, record)
+        self.assertEqual([t['codexTurnId'] for t in chat['turns']], ['prior', 'fresh'])
+        self.assertIs(chat['turns'][-1], record['turn'])
+        self.assertFalse(merge_thread(chat, snapshot))
+        indexed = dict(snapshot, turns=[prior, {'codexTurnId': 'fresh', 'codexOrdinal': 2,
+                                                'prompt': 'q', 'messages': [], 'status': 'completed',
+                                                'output': '', 'result': ''}])
+        merge_thread(chat, indexed)
+        self.assertEqual(len(chat['turns']), 2)
+        self.assertIs(chat['turns'][-1], record['turn'])
+        self.assertEqual(record['turn']['output'], '新回复')
+        self.assertTrue(merge_thread(chat, snapshot))
+        self.assertEqual([t['codexTurnId'] for t in chat['turns']], ['prior'])
+
+    def test_terminal_status_before_reply_preserves_live_text_until_item_arrives(self):
+        live = {'codexTurnId': 'live', 'status': 'running', 'prompt': 'p', 'output': '流式回复'}
+        chat = {'turns': [live]}
+        incoming = {'codexTurnId': 'live', 'codexOrdinal': 1, 'status': 'completed',
+                    'prompt': 'p', 'output': '', 'result': '', 'messages': [{'role': 'user', 'text': 'p'}]}
+        snapshot = {'threadId': 'thread', 'title': 'T', 'cwd': '.', 'visible': True,
+                    'historyAvailable': True, 'turns': [incoming]}
+        self.assertTrue(merge_thread(chat, snapshot, live))
+        self.assertFalse(merge_thread(chat, snapshot))
+        self.assertEqual(live['status'], 'completed')
+        self.assertEqual([item['text'] for item in _display_messages(live)], ['p', '流式回复'])
+        self.assertEqual(incoming['output'], '')
+        self.assertEqual(len(incoming['messages']), 1)
+        incoming.update(output='正式回复', result='正式回复')
+        incoming['messages'].append({'role': 'assistant', 'text': '正式回复', 'phase': 'final_answer'})
+        self.assertTrue(merge_thread(chat, snapshot))
+        self.assertEqual([item['text'] for item in _display_messages(live)], ['p', '正式回复'])
+        self.assertIs(_display_messages(live), live['messages'])
+
+    def test_notification_after_user_item_supplies_final_text_without_duplicate(self):
+        turn = {'codexTurnId': 'live', 'status': 'running', 'messages': [{'role': 'user', 'text': 'p'}]}
+        chat = {'id': 'chat', 'threadId': 'thread', 'turns': [turn]}
+        controller = SimpleNamespace(store=SimpleNamespace(conversations=[chat]), refresh_list=lambda: None,
+                                     conversation_sync=SimpleNamespace(request=lambda: None))
+        sync = SimpleNamespace(pet=SimpleNamespace(chat_controller=lambda: controller))
+        notification = {'thread': 'thread', 'turn': 'live', 'started': 1800000000,
+                        'status': 'completed', 'final': '先到的通知'}
+        notification_history(sync, notification, {})
+        self.assertEqual([item['text'] for item in _display_messages(turn)], ['p', '先到的通知'])
+        turn['messages'].append({'role': 'assistant', 'text': '已入库回复'})
+        notification_history(sync, notification, {})
+        self.assertEqual([item['text'] for item in _display_messages(turn)], ['p', '已入库回复'])
+
+    def test_legacy_key_with_colons_keeps_the_correct_turn_id(self):
+        chat = cached_chat(thread='local:thread-1', turn='turn-7')
+        chats, _ = coalesce_conversations([chat])
+        self.assertEqual(chats[0]['turns'][0]['codexTurnId'], 'turn-7')
+
+    def test_alias_merge_keeps_one_live_object_and_protects_unindexed_text(self):
+        running = {'prompt': 'p', 'output': '原生实时回复', 'summary': '摘要', 'codexTurnId': 'live'}
+        chat = {'turns': [dict(running, output='旧副本')]}
+        record = {'threadId': '1', 'visible': True, 'title': 'T', 'cwd': '.', 'historyAvailable': True,
+                  'turns': [{'codexTurnId': 'live', 'prompt': 'p', 'messages': [], 'output': '',
+                             'status': 'running', 'summary': ''}]}
+        merge_thread(chat, record, running)
+        self.assertEqual(len(chat['turns']), 1)
+        self.assertIs(chat['turns'][0], running)
+        self.assertEqual(running['output'], '原生实时回复')
+        self.assertEqual(running['summary'], '摘要')
+        self.assertEqual(record['turns'][0]['output'], '')
+
+    def test_unchanged_turns_reuse_messages_and_never_mutate_reader_cache(self):
+        chat = {'turns': []}
+        record = {'threadId': '1', 'title': 'T', 'cwd': '.', 'visible': True, 'historyAvailable': True,
+                  'turns': [{'prompt': 'p', 'codexTurnId': '1', 'messages': [{'text': 'a'}]}]}
+        self.assertTrue(merge_thread(chat, record))
+        turn = chat['turns'][0]
+        messages = turn['messages']
+        self.assertIsNot(messages, record['turns'][0]['messages'])
+        self.assertFalse(merge_thread(chat, record))
+        self.assertIs(chat['turns'][0]['messages'], messages)
+        record['turns'][0]['messages'][0]['text'] = 'b'
+        self.assertEqual(messages[0]['text'], 'a')
+        self.assertTrue(merge_thread(chat, record, turn))
+        self.assertIs(chat['turns'][0], turn)
+        self.assertEqual(turn['messages'][0]['text'], 'b')
+
     def test_only_adjacent_matching_tool_types_are_grouped(self):
         messages = [{'id': str(index), 'role': role, 'toolType': kind} for index, (role, kind) in enumerate([
             ('tool', 'commandExecution'), ('tool', 'commandExecution'),
@@ -358,6 +547,19 @@ class ControllerTests(unittest.TestCase):
         before = deepcopy(self.controller.active)
         self.refresh()
         self.assertEqual(self.controller.active, before)
+
+    def test_render_shows_live_text_once_until_index_catches_up(self):
+        self.fixture.turn(status='inProgress')
+        self.fixture.agent('a1', '进度', 2, phase='commentary')
+        self.refresh()
+        controller = self.controller
+        turn = controller.active['turns'][0]
+        turn['output'] = '进度和后续文字'
+        controller.render()
+        self.assertIn('进度和后续文字', controller.window.view.toPlainText())
+        self.fixture.agent('a1', turn['output'], 2, phase='commentary', revision=9)
+        self.refresh()
+        self.assertEqual(controller.window.view.toPlainText().count('进度和后续文字'), 1)
 
     def test_background_updates_preserve_reading_position(self):
         self.fixture.agent('a1', '较长的既有回复\n' * 150, 2)
@@ -722,6 +924,37 @@ class ControllerTests(unittest.TestCase):
         self.app.processEvents()
         self.assertFalse(panel.isVisible())
         self.assertFalse(controller.file_views.active)
+        self.assertFalse(controller.file_views.panels)
+        self.assertFalse(controller._tool_details)
+
+    def test_reopened_diff_restores_scroll_without_retaining_closed_editors(self):
+        from PySide6.QtCore import QCoreApplication, QEvent, QUrl
+        from shiboken6 import isValid
+        self.fixture.change(diff='@@ -1 +1 @@\n-' + 'old ' * 300 + '\n+' + 'new ' * 300)
+        self.refresh()
+        controller = self.controller
+        controller.open_history()
+        href = QUrl('bailong-tool:' + tool_token('thread-1', 'file-1'))
+        click = controller.window.view.anchorClicked.emit
+        click(href)
+        self.app.processEvents()
+        panel = next(iter(controller.file_views.panels.values()))
+        panel.after.horizontalScrollBar().setValue(130)
+        click(href)
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        self.assertFalse(isValid(panel))
+        click(href)
+        self.app.processEvents()
+        new = next(iter(controller.file_views.panels.values()))
+        self.assertEqual(new.after.horizontalScrollBar().value(), 130)
+
+    def test_unchanged_content_gets_new_tool_links_when_alias_is_resolved(self):
+        self.fixture.command()
+        self.refresh()
+        self.controller.active['threadId'] = 'new-id'
+        self.controller.render()
+        self.assertIn(tool_token('new-id', 'cmd-1'), self.controller._tool_targets)
+        self.assertNotIn(tool_token('thread-1', 'cmd-1'), self.controller._tool_targets)
 
     def test_file_details_resize_keeps_latest_clicked_file_position(self):
         from PySide6.QtCore import QUrl

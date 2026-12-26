@@ -51,6 +51,10 @@ def create_dock_controls(pet):
             enabled = (pet.isVisible() and not pet.manual_hidden and not pet.fullscreen_hidden
                        and not getattr(pet, 'pet_only', False)
                        and getattr(pet, 'exit_reason', None) is None)
+            # Undocked controls follow owner events. A stable lease needs no
+            # cursor query, geometry pass or window restacking every 60 ms.
+            if (not enabled or not pet.dock_edge) and self.lease.edge == pet.dock_edge and self.visible == enabled:
+                return False
             cursor = QCursor.pos()
             rect = pet.dock_rect().toAlignedRect() if pet.dock_edge else pet.rect()
             over_pet = rect.contains(pet.mapFromGlobal(cursor))
@@ -64,9 +68,10 @@ def create_dock_controls(pet):
                                         self.interacting(), enabled)
             changed = visible != self.visible
             self.visible = visible
-            for window in windows[:2]:
-                if window is not None:
-                    window.sync_visibility()
+            if changed or (enabled and pet.dock_edge and visible):
+                for window in windows[:2]:
+                    if window is not None:
+                        window.sync_visibility()
             if enabled and pet.dock_edge and any(window is not None and window.isVisible() for window in (
                     getattr(pet, 'bubble', None), getattr(pet, 'notification_bubble', None),
                     getattr(pet, 'quota_panel', None), getattr(pet, 'settings_panel', None))):

@@ -38,6 +38,22 @@ class ActivityRuntimeTests(unittest.TestCase):
         self.assertEqual(len(reducer.accept([task('completed')], 61)), 1)
         self.assertEqual(reducer.accept([task('completed')], 63), [])
 
+    def test_external_task_finishing_between_polls_is_shown_once(self):
+        for state in ('completed', 'failed'):
+            with self.subTest(state=state):
+                reducer = ActivityReducer()
+                old = dict(task('completed', key='old'), external=True, completed_at=900)
+                fresh = dict(task(state, key='cli'), external=True, completed_at=1001)
+                desktop = dict(task('completed', key='desktop'), completed_at=1001)
+                self.assertEqual(reducer.accept([old], 0, observed_at=1000.5), [])
+                self.assertEqual(reducer.accept([old, fresh, desktop], 2, observed_at=1002.5), [fresh])
+                self.assertEqual(reducer.accept([old, fresh, desktop], 63, observed_at=1063.5), [])
+
+    def test_external_task_status_comes_from_the_index(self):
+        external = dict(task('completed'), external=True)
+        hints = [{'title': external['title'], 'state': 'running'}]
+        self.assertEqual(apply_ui_hints([external], hints), [external])
+
     def test_new_turn_does_not_inherit_completion(self):
         reducer = ActivityReducer()
         reducer.accept([task('running')], 0)
@@ -109,17 +125,18 @@ class ActivityRuntimeTests(unittest.TestCase):
         self.assertNotIn('activity_token', failed)
         self.assertEqual(reducer.accept([failed], 1)[0]['state'], 'failed')
 
-    def test_native_promotion_expiry_never_replays_old_terminal_state(self):
+    def test_native_promotion_expiry_waits_briefly_without_replaying_old_terminal_state(self):
         for state in ('completed', 'failed'):
             for initial in (False, True):
                 with self.subTest(state=state, initial=initial):
-                    original = task(state, initial=initial)
+                    original = dict(task(state, initial=initial), completed_at=1000)
                     promoted = apply_ui_hints([original], [{'title': original['title'], 'state': 'running'}])
                     reducer = ActivityReducer()
-                    self.assertEqual(len(reducer.accept(promoted, 0)), 1)
-                    self.assertEqual(reducer.accept([original], 1), [])
-                    self.assertEqual(reducer.accept([original], 2), [])
+                    self.assertEqual(len(reducer.accept(promoted, 0, observed_at=1000.5)), 1)
+                    self.assertEqual(reducer.accept([original], 1, observed_at=1001)[0]['state'], 'unknown')
                     self.assertEqual(reducer.terminal_until, {})
+                    self.assertEqual(reducer.accept([original], runtime_module.STALE_SECONDS), [])
+                    self.assertEqual(reducer.accept([original], runtime_module.TERMINAL_SECONDS), [])
 
     def test_index_catching_up_to_running_restores_real_completion_tracking(self):
         reducer = ActivityReducer()
@@ -128,6 +145,78 @@ class ActivityRuntimeTests(unittest.TestCase):
         reducer.accept([task('running')], 1)
         self.assertEqual(reducer.accept([task('completed')], 2)[0]['state'], 'completed')
         self.assertEqual(reducer.accept([task('completed')], 63), [])
+
+    def test_late_sidebar_label_cannot_hide_an_observed_turn_ending(self):
+        for state in ('completed', 'failed'):
+            for label in ('running', 'needs_input'):
+                with self.subTest(state=state, label=label):
+                    reducer = ActivityReducer()
+                    running = task('running')
+                    done = dict(task(state), completed_at=1001)
+                    hints = [{'title': running['title'], 'state': label}]
+                    reducer.accept(apply_ui_hints([running], hints), 0, observed_at=1000)
+                    for now in (2, 4):
+                        promoted = apply_ui_hints([done], hints)
+                        self.assertEqual(reducer.accept(promoted, now, observed_at=1000 + now)[0]['state'], label)
+                    self.assertEqual(reducer.accept([done], 6, observed_at=1006), [done])
+                    self.assertEqual(reducer.accept([done], 65, observed_at=1065), [done])
+                    self.assertEqual(reducer.accept([done], 66, observed_at=1066), [])
+
+    def test_late_sidebar_label_does_not_transfer_activity_across_sessions_or_turns(self):
+        reducer = ActivityReducer()
+        reducer.accept([task('running')], 0, observed_at=1000)
+        other_turn = dict(task('completed', turn='t2'), completed_at=900)
+        other_key = dict(task('failed', key='b', title='项目乙'), completed_at=900)
+        external = dict(task('completed', key='cli', title='CLI'), external=True, completed_at=1001)
+        rows = [other_turn, other_key, external]
+        hints = [{'title': row['title'], 'state': 'running'} for row in rows]
+        visible = reducer.accept(apply_ui_hints(rows, hints), 2, observed_at=1002)
+        self.assertEqual([row['state'] for row in visible], ['running', 'running', 'completed'])
+        visible = reducer.accept(rows, 4, observed_at=1004)
+        self.assertEqual([row['state'] for row in visible], ['unknown', 'unknown', 'completed'])
+        self.assertEqual(reducer.accept(rows, 10, observed_at=1010), [external])
+        self.assertEqual(reducer.accept(rows, 62, observed_at=1062), [])
+
+    def test_linked_work_ending_does_not_replay_the_old_root_completion(self):
+        old = task('completed', initial=True)
+        linked = dict(old, state='running', activity_token='linked-turn:current-root-turn')
+        reducer = ActivityReducer()
+        self.assertEqual(reducer.accept([linked], 0), [linked])
+        self.assertEqual(reducer.accept([old], 1)[0]['state'], 'unknown')
+        self.assertEqual(reducer.accept([old], runtime_module.STALE_SECONDS), [])
+
+    def test_linked_task_keeps_its_confirmed_completion_after_index_delay(self):
+        old = dict(task('idle', turn='old-turn'), completed_at=100)
+        linked = dict(old, state='running', activity_token='linked-turn:current-turn')
+        reducer = ActivityReducer()
+        reducer.accept([linked], 0, observed_at=1000)
+        other_completion = dict(task('completed', turn='unrelated-turn'), completed_at=1001)
+        self.assertEqual(reducer.accept([other_completion], 2, observed_at=1002)[0]['state'], 'unknown')
+        self.assertEqual(reducer.accept([old], 9, observed_at=1009), [])
+        done = dict(task('completed', turn='current-turn'), completed_at=1001)
+        self.assertEqual(reducer.accept([done], 10, observed_at=1010), [done])
+        self.assertEqual(reducer.accept([done], 69, observed_at=1069), [done])
+        self.assertEqual(reducer.accept([done], 70, observed_at=1070), [])
+
+    def test_sidebar_task_keeps_a_new_completion_even_if_the_working_label_was_delayed(self):
+        old = dict(task('completed', turn='old-turn'), completed_at=100)
+        hints = [{'title': old['title'], 'state': 'running'}]
+        reducer = ActivityReducer()
+        reducer.accept(apply_ui_hints([old], hints), 0, observed_at=1000)
+        done = dict(task('completed', turn='current-turn'), completed_at=1001)
+        self.assertEqual(reducer.accept(apply_ui_hints([done], hints), 2, observed_at=1002)[0]['state'], 'running')
+        self.assertEqual(reducer.accept([done], 4, observed_at=1004), [done])
+        self.assertEqual(reducer.accept([done], 63, observed_at=1063), [done])
+        self.assertEqual(reducer.accept([done], 64, observed_at=1064), [])
+
+    def test_confirmed_interruption_dismisses_a_linked_task_without_a_completion_card(self):
+        old = task('idle', turn='old-turn')
+        linked = dict(old, state='running', activity_token='linked-turn:current-turn')
+        reducer = ActivityReducer()
+        reducer.accept([linked], 0, observed_at=1000)
+        stopped = dict(task('idle', turn='current-turn'), completed_at=1001)
+        self.assertEqual(reducer.accept([stopped], 2, observed_at=1002), [])
+        self.assertEqual(reducer.terminal_until, {})
 
 
 class NativeHintCollectionTests(unittest.TestCase):
@@ -200,12 +289,39 @@ class NativeHintCollectionTests(unittest.TestCase):
             self.runtime._collect(123, 91.0)
             self.assertEqual(run.call_count, 3, 'a reused title must not inherit another root hint')
 
+    def test_indexed_completion_refreshes_the_working_hint_immediately(self):
+        self.rows[0]['state'] = 'running'
+        settled = self.response({'available': True, 'hints': []})
+        with patch.object(runtime_module.subprocess, 'run', side_effect=[self.response(), settled]) as run:
+            self.assertEqual(self.runtime._collect(123, 90.0)['sessions'][0]['state'], 'running')
+            self.rows[0].update(state='completed', completed_at=1000)
+            self.now = 102.0
+            self.assertEqual(self.runtime._collect(123, 90.0)['sessions'][0]['state'], 'completed')
+            self.assertEqual(run.call_count, 2)
+
     def test_no_unique_titles_never_queries_native_ui(self):
         self.rows = [task('idle', title='未命名任务')]
         with patch.object(runtime_module.subprocess, 'run') as run:
             result = self.runtime._collect(123, 90.0)
         run.assert_not_called()
         self.assertEqual(result['uiPromotionCount'], 0)
+
+    def test_returning_after_empty_snapshot_gets_a_fresh_observation(self):
+        rows = self.rows
+        with patch.object(runtime_module.subprocess, 'run', return_value=self.response()) as run:
+            self.runtime._collect(123, 90.0)
+            self.rows = []
+            self.runtime._collect(123, 90.0)
+            self.rows = rows
+            self.assertEqual(self.runtime._collect(123, 90.0)['uiPromotionCount'], 1)
+            self.assertEqual(run.call_count, 2)
+
+    def test_external_only_titles_never_query_native_ui(self):
+        self.rows = [dict(task('running', title='CLI task'), external=True)]
+        with patch.object(runtime_module.subprocess, 'run') as run:
+            result = self.runtime._collect(123, 90.0)
+        run.assert_not_called()
+        self.assertEqual(result['sessions'], self.rows)
 
 
 if __name__ == '__main__':

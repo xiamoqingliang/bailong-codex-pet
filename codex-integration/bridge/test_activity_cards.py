@@ -118,6 +118,38 @@ class QtCardsTests(unittest.TestCase):
         self.assertEqual(self.opened[-1], 'sample-running')
         self.stack._menu.hide()
 
+    def test_automatic_selection_follows_priority_changes_and_keeps_ties_stable(self):
+        running, waiting = self.fixtures()[:2]
+        self.stack.set_sessions([running, waiting])
+        self.assertEqual(self.stack.current_key, waiting['key'])
+        self.stack.set_sessions([dict(running, state='needs_input'), dict(waiting, state='running')])
+        self.assertEqual(self.stack.current_key, running['key'])
+        self.stack.set_sessions([dict(waiting, state='running'), running])
+        self.assertEqual(self.stack.current_key, running['key'])
+        self.stack.set_sessions([running, dict(waiting, state='failed')])
+        self.stack.activate_current()
+        self.assertEqual(self.opened, [waiting['key']])
+
+    def test_manual_selection_survives_priority_changes_until_the_task_disappears(self):
+        running, waiting, done = self.fixtures()[:3]
+        self.stack.set_sessions([running, done])
+        self.stack.next_button.click()
+        self.stack.set_sessions([waiting, running, done])
+        self.assertEqual(self.stack.current_key, running['key'])
+        self.stack.select_session(waiting['key'], activate=True)
+        self.stack.set_sessions([dict(waiting, state='running'), done])
+        self.assertEqual(self.stack.current_key, waiting['key'])
+        self.assertEqual(self.opened, [waiting['key']])
+        self.stack.set_sessions([done, running])
+        self.assertEqual(self.stack.current_key, done['key'])
+        self.stack.set_sessions([waiting, done, running])
+        self.assertEqual(self.stack.current_key, waiting['key'])
+        self.stack.select_session(running['key'])
+        self.stack.set_sessions([])
+        self.assertIsNone(self.stack.current_key)
+        self.stack.set_sessions([running, waiting])
+        self.assertEqual(self.stack.current_key, waiting['key'])
+
     def test_empty_inactive_owner_hidden_and_plain_text(self):
         self.stack.set_sessions([])
         self.stack._reveal_animation.setCurrentTime(450)

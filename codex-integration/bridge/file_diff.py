@@ -111,28 +111,46 @@ def create_file_views(view):
     from PySide6.QtGui import (QColor, QFont, QTextCharFormat, QTextCursor,
                               QTextFormat, QSyntaxHighlighter, QPyTextObject)
     from PySide6.QtWidgets import (QFrame, QWidget, QVBoxLayout, QHBoxLayout,
-                                 QLabel, QPlainTextEdit)
+                                 QLabel, QPlainTextEdit, QTextEdit)
     from bailong_theme import SCROLLBAR_STYLE
 
     object_type = int(QTextFormat.ObjectTypes.UserObject) + 72
     token_property = int(QTextFormat.Property.UserProperty) + 72
 
     class LineColors(QSyntaxHighlighter):
+        palette = {'old': ('#fbe9ec', '#8f3547'), 'new': ('#e7f4eb', '#246b43'),
+                   'hunk': ('#eee7f5', '#8061a3')}
+
         def __init__(self, document):
             super().__init__(document)
             self.styles = []
 
         def highlightBlock(self, value):
+            if not value:
+                return  # Empty changes use full-width selections below.
             index = self.currentBlock().blockNumber()
             style = self.styles[index] if index < len(self.styles) else 'context'
-            palette = {'old': ('#fbe9ec', '#8f3547'), 'new': ('#e7f4eb', '#246b43'),
-                       'hunk': ('#eee7f5', '#8061a3')}
-            if style in palette:
-                background, foreground = palette[style]
+            if style in self.palette:
+                background, foreground = self.palette[style]
                 fmt = QTextCharFormat()
                 fmt.setBackground(QColor(background))
                 fmt.setForeground(QColor(foreground))
-                self.setFormat(0, len(value), fmt)
+                # Qt indexes UTF-16 units. Exclude the block's paragraph mark.
+                self.setFormat(0, self.currentBlock().length() - 1, fmt)
+
+        def mark_empty_changes(self, editor, lines):
+            # An empty block has no characters to highlight. Paint the row
+            # without adding placeholder text to the user's copied code.
+            selections = []
+            for index, (line, style) in enumerate(zip(lines, self.styles)):
+                if line or style not in ('old', 'new'):
+                    continue
+                selection = QTextEdit.ExtraSelection()
+                selection.cursor = QTextCursor(editor.document().findBlockByNumber(index))
+                selection.format.setBackground(QColor(self.palette[style][0]))
+                selection.format.setProperty(QTextFormat.Property.FullWidthSelection, True)
+                selections.append(selection)
+            editor.setExtraSelections(selections)
 
     class FilePanel(QFrame):
         def __init__(self):
@@ -171,8 +189,31 @@ def create_file_views(view):
             for index, editor in enumerate(self.editors):
                 editor.verticalScrollBar().valueChanged.connect(
                     lambda value, index=index: self._sync_scroll(index, value, False))
+                editor.verticalScrollBar().rangeChanged.connect(self._align_vertical_scroll)
                 editor.horizontalScrollBar().valueChanged.connect(
                     lambda value, index=index: self._sync_scroll(index, value, True))
+                editor.horizontalScrollBar().rangeChanged.connect(self._align_viewports)
+
+        def _align_viewports(self):
+            # A horizontal bar on just one side otherwise changes how many
+            # rows fit, so the vertical scroll positions diverge at the end.
+            for index, editor in enumerate(self.editors):
+                other = self.editors[1 - index].horizontalScrollBar()
+                reserve = other.maximum() > 0 and editor.horizontalScrollBar().maximum() == 0
+                bottom = other.sizeHint().height() if reserve else 0
+                if editor.viewportMargins().bottom() != bottom:
+                    editor.setViewportMargins(0, 0, 0, bottom)
+
+        def _align_vertical_scroll(self):
+            # Qt may clamp one side a row early while a bar changes sides.
+            # Once both ranges settle, recover the position the other kept.
+            if self._syncing:
+                return
+            left, right = self.before.verticalScrollBar(), self.after.verticalScrollBar()
+            if left.maximum() == right.maximum() and left.value() != right.value():
+                value = max(left.value(), right.value())
+                left.setValue(value)
+                right.setValue(value)
 
         def _sync_scroll(self, index, value, horizontal):
             if self._syncing:
@@ -193,11 +234,13 @@ def create_file_views(view):
             kind, diff = signature
             if kind == 'add':
                 bodies = ['', diff or '']
-                styles = [[], ['new'] * max(1, len((diff or '').splitlines()))]
+                lines = [[], bodies[1].splitlines()]
+                styles = [[], ['new'] * len(lines[1])]
                 labels = ['原文件（新增前为空）', '新文件（完整新增）']
             elif kind == 'delete':
                 bodies = [diff or '', '']
-                styles = [['old'] * max(1, len((diff or '').splitlines())), []]
+                lines = [bodies[0].splitlines(), []]
+                styles = [['old'] * len(lines[0]), []]
                 labels = ['原文件（已删除）', '新文件（内容为空）']
             else:
                 rows = comparison_rows(diff or '', kind)
@@ -213,8 +256,9 @@ def create_file_views(view):
                         right.append(item['right'])
                         left_styles.append('old' if item['change'] in ('delete', 'replace') else 'context')
                         right_styles.append('new' if item['change'] in ('add', 'replace') else 'context')
+                lines = [left, right]
                 bodies, styles, labels = ['\n'.join(left), '\n'.join(right)], [left_styles, right_styles], ['原文件', '新文件']
-            self._line_count = max(1, *(len(body.splitlines()) for body in bodies))
+            self._line_count = max(1, len(lines[0]), len(lines[1]))
             self._syncing = True
             try:
                 for index, editor in enumerate(self.editors):
@@ -222,11 +266,13 @@ def create_file_views(view):
                     self.highlighters[index].styles = styles[index]
                     editor.setPlainText(bodies[index])
                     self.highlighters[index].rehighlight()
+                    self.highlighters[index].mark_empty_changes(editor, lines[index])
                     self.labels[index].setText(labels[index])
                     editor.horizontalScrollBar().setValue(horizontal)
                     editor.verticalScrollBar().setValue(vertical)
             finally:
                 self._syncing = False
+            self._align_vertical_scroll()
             self._signature = signature
             return self.preferred_height() != old_height
 
@@ -245,6 +291,7 @@ def create_file_views(view):
         def __init__(self):
             super().__init__(view)
             self.panels = {}
+            self.saved_scroll = {}
             self.active = set()
             self.order = []
             self.positions = {}
@@ -263,9 +310,18 @@ def create_file_views(view):
             self.positions = {}
             self.active = set(changes)
             self.order = list(changes)
-            for token, panel in self.panels.items():
-                if token not in self.active:
-                    panel.hide()
+            for token in self.panels.keys() - self.active:
+                panel = self.panels.pop(token)
+                # The two editors, highlighters and full diff can be large.
+                # Only keep the scroll coordinates for recently closed files.
+                self.saved_scroll[token] = [(editor.horizontalScrollBar().value(),
+                                             editor.verticalScrollBar().value()) for editor in panel.editors]
+                if len(self.saved_scroll) > 128:
+                    self.saved_scroll.pop(next(iter(self.saved_scroll)))
+                panel.hide()
+                panel.deleteLater()
+            if not changes:
+                return
             dirty = False
             for token, change in changes.items():
                 if token not in self.panels:
@@ -292,6 +348,15 @@ def create_file_views(view):
             if dirty:
                 self.invalidate_sizes()
             self.update_positions()
+            for token in self.active.intersection(self.saved_scroll):
+                panel = self.panels[token]
+                panel._syncing = True
+                try:
+                    for editor, (horizontal, vertical) in zip(panel.editors, self.saved_scroll.pop(token)):
+                        editor.horizontalScrollBar().setValue(horizontal)
+                        editor.verticalScrollBar().setValue(vertical)
+                finally:
+                    panel._syncing = False
 
         def invalidate_sizes(self):
             for token, position in self.positions.items():

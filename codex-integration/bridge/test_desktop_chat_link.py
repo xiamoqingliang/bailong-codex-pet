@@ -219,6 +219,16 @@ class LinkTests(unittest.TestCase):
                 session.run("do not overlap")
             self.assertFalse(any(call[0] in ("start_turn", "interrupt") for call in self.ipc.calls))
 
+    def test_older_legacy_turn_cannot_hide_active_canonical_turn(self):
+        value = snapshot()
+        active = snapshot(turn_id="active", status="inProgress")["conversationState"]["turns"][0]
+        value["conversationState"]["turnHistory"] = {"kind": "canonical", "history": {
+            "entitiesByKey": {"turn:active": active}, "islands": [{"entries": [{"value": "turn:active"}]}]}}
+        self.ipc.changes = deque([value])
+        with self.assertRaisesRegex(RuntimeError, "消息尚未发送"):
+            self.create().run("do not overlap")
+        self.assertFalse(any(call[0] in ("start_turn", "interrupt") for call in self.ipc.calls))
+
     def test_uncertain_send_is_not_replayed(self):
         self.ipc.start_error = DesktopOutcomeUnknown("lost response")
         session = self.create()

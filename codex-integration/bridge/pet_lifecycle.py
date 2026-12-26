@@ -52,6 +52,8 @@ class PetLifecycle:
     exit_host_pid = None
     exit_host_app_started_at = None
     _local_hide_pending = False
+    _last_avatar_id = None
+    _saw_close_request = False
     _exit_watchdog = None
 
     def follow_host(self, state):
@@ -162,16 +164,20 @@ class PetLifecycle:
                 return self.apply_visibility()
             return super().set_manual_hidden(hidden)
         state = self._read_bridge_state()
-        # A local Hide wins over an old native-open sample until Hide has been
-        # observed. An explicit tray Show cancels that intent immediately.
+        # Hide locally even when the request cannot be submitted. Old open
+        # samples still belong to this cycle. Tray Show cancels it immediately.
         self._local_hide_pending = bool(hidden)
+        self._saw_close_request = False
+        if hidden:
+            self._observe_avatar(state)
         try:
-            self._request_native_visibility(not hidden, state)
+            submitted = self._request_native_visibility(not hidden, state)
         except OSError:
-            pass
+            submitted = False
         if hidden or self._native_can_show(state):
             self.manual_hidden = bool(hidden)
             self.apply_visibility()
+        return submitted
 
     def apply_native_hidden(self, hidden):
         self.applying_native_visibility = True
@@ -180,12 +186,28 @@ class PetLifecycle:
         finally:
             self.applying_native_visibility = False
 
+    def _observe_avatar(self, state):
+        # Keep the last confirmed avatar across a missing sample at Hide time.
+        if not state or state.get("selectionKnown") is not True or "selectedAvatarId" not in state:
+            return False
+        avatar = state["selectedAvatarId"]
+        if avatar is not None and (not isinstance(avatar, str) or not avatar):
+            return False
+        previous, self._last_avatar_id = self._last_avatar_id, avatar
+        return avatar is None or (previous is not None and avatar != previous)
+
     def allow_native_visible(self, state, active):
         if self.exit_reason is not None:
             return False
-        if self._local_hide_pending:
-            if state and state.get("overlayOpen") is False:
+        changed = self._observe_avatar(state)
+        if self._local_hide_pending and state:
+            # A quick close/reopen may occur between overlay samples. The
+            # persisted switch must actually cycle before an open wins.
+            requested = state.get("requestedOpen")
+            if requested is False:
+                self._saw_close_request = True
+            disabled = state.get("selectionKnown") is True and state.get("nativePetVisible") is False
+            reopened = self._saw_close_request and requested is True
+            if changed or disabled or reopened or state.get("overlayOpen") is False:
                 self._local_hide_pending = False
-            else:
-                return False
-        return active
+        return active and not self._local_hide_pending

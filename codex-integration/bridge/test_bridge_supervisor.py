@@ -24,13 +24,15 @@ CLOSED = Observation(True, False, 123, False, True, "codex", True)
 
 
 class StartupTests(unittest.TestCase):
-    def run_one_iteration(self, contents, *, missing_worker=False, stop_mode="marker"):
+    def run_one_iteration(self, contents, *, missing_worker=False, stop_mode="marker", old_stop=False):
         """Exercise actual startup and shutdown with no native UI/process work."""
         with tempfile.TemporaryDirectory(prefix="bailong-first-start-") as folder:
             base = Path(folder) / "codex-integration/bridge"
             base.mkdir(parents=True)
             if contents is not None:
                 (base / "bridge-status.json").write_bytes(contents)
+            if old_stop:
+                supervisor.signal_stop(base, "supervisor.stop")
             if not missing_worker:
                 (base / "bridge_pet.py").write_text("# fixture")
             (base / "codex_observer.ps1").write_text("# fixture")
@@ -84,6 +86,49 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual(result, 0)
                 self.assertEqual(state["pendingChildPids"], [])
                 self.assertIsNone(error)
+
+    def test_explicit_restart_clears_unchanged_previous_stop(self):
+        result, state, _, _ = self.run_one_iteration(None, old_stop=True)
+        self.assertEqual(result, 0)
+        self.assertEqual(state["stopReason"], "supervisor-stop")
+
+    def test_new_stop_during_startup_wait_cancels_without_touching_previous_children(self):
+        for wait_for in ("mutex", "pending-child"):
+            with self.subTest(wait_for=wait_for), tempfile.TemporaryDirectory() as folder:
+                base = Path(folder) / "codex-integration/bridge"
+                base.mkdir(parents=True)
+                stop = base / "supervisor.stop"
+                mutex = Mock()
+                if wait_for == "mutex":
+                    supervisor.signal_stop(base, stop.name)
+                    old = time.time() - 30
+                    os.utime(stop, (old, old))
+                    mutex.acquire.side_effect = (False, True)
+                else:
+                    (base / "bridge-status.json").write_text('{"pendingChildPids":[123]}')
+                    mutex.acquire.return_value = True
+                waiting = True
+
+                def request_stop(seconds):
+                    nonlocal waiting
+                    self.assertTrue(waiting)
+                    waiting = False
+                    supervisor.signal_stop(base, stop.name)
+
+                with (patch.object(supervisor, "WindowsMutex", return_value=mutex),
+                      patch.object(supervisor, "process_alive", side_effect=lambda pid: waiting),
+                      patch.object(supervisor.time, "sleep", side_effect=request_stop),
+                      patch.object(supervisor, "NativeMiniController") as native,
+                      patch.object(supervisor, "launch_hidden") as launch,
+                      patch("detached_launcher.process_requires_detach", return_value=False)):
+                    self.assertEqual(supervisor.run_supervisor(base), 0)
+                self.assertFalse(waiting)
+                self.assertTrue(stop.is_file())
+                self.assertFalse((base / "pet.stop").exists())
+                self.assertFalse((base / "observer.stop").exists())
+                mutex.close.assert_called_once()
+                native.assert_not_called()
+                launch.assert_not_called()
 
     def test_normal_shutdown_reason_distinguishes_uninstall_and_interrupt(self):
         for mode, reason in (("uninstall", "uninstall-request"), ("interrupt", "keyboard-interrupt")):

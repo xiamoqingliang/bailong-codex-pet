@@ -56,7 +56,9 @@ class PetLifecycleTests(unittest.TestCase):
                 self._exit_watchdog = mock.Mock()
             def _read_bridge_state(self): return self.state
             def _native_can_show(self, state): return bool(state and state.get("overlayOpen"))
-            def _request_native_visibility(self, visible, state): self.requests.append(visible)
+            def _request_native_visibility(self, visible, state):
+                self.requests.append(visible)
+                return bool(state)
             def _publish_closing(self): self.closing_records.append(self.exit_reason)
             def _finish_exit(self): self.finished += 1
 
@@ -110,6 +112,46 @@ class PetLifecycleTests(unittest.TestCase):
         self.assertTrue(self.pet.allow_native_visible(self.pet.state, True))
         self.pet.apply_native_hidden(False)
         self.assertTrue(self.pet.isVisible())
+
+    def test_failed_hide_survives_old_samples_but_not_another_avatar(self):
+        state = self.pet.state
+        state.update(selectionKnown=True, selectedAvatarId="custom:bailong-full",
+                     nativePetVisible=True, requestedOpen=True, overlayHwnd=900)
+        with mock.patch.object(self.pet, "_request_native_visibility", side_effect=PermissionError):
+            self.assertIs(self.pet.set_manual_hidden(True), False)
+        for sample, active in ((state, True), (None, False),
+                               (dict(state, selectionKnown=False, selectedAvatarId=None), False),
+                               (dict(state, _observerGeneration="next"), False), (state, True)):
+            self.assertFalse(self.pet.allow_native_visible(sample, active))
+            self.assertFalse(self.pet.isVisible())
+        other = dict(state, selectedAvatarId="custom:other")
+        self.assertFalse(self.pet.allow_native_visible(other, False))
+        self.assertTrue(self.pet.allow_native_visible(state, True))
+        self.pet.apply_native_hidden(False)
+        self.assertTrue(self.pet.isVisible())
+
+    def test_hide_without_state_uses_last_visible_selection_until_reselected(self):
+        state = dict(self.pet.state, selectionKnown=True, selectedAvatarId="custom:bailong-full")
+        self.assertTrue(self.pet.allow_native_visible(state, True))
+        self.pet.state = None
+        self.assertIs(self.pet.set_manual_hidden(True), False)
+        self.assertFalse(self.pet.allow_native_visible(state, True))
+        self.assertFalse(self.pet.isVisible())
+        self.assertFalse(self.pet.allow_native_visible(dict(state, selectedAvatarId=None), False))
+        self.assertTrue(self.pet.allow_native_visible(state, True))
+
+    def test_local_hide_ends_on_explicit_visibility_cycle_even_if_overlay_stays_open(self):
+        state = self.pet.state
+        state.update(selectionKnown=True, selectedAvatarId="custom:bailong-full",
+                     nativePetVisible=True, requestedOpen=True)
+        for change, active in (({"nativePetVisible": False}, False), ({"requestedOpen": False}, True)):
+            with self.subTest(change=change):
+                self.assertIs(self.pet.set_manual_hidden(True), True)
+                self.assertFalse(self.pet.allow_native_visible(state, True))
+                self.assertFalse(self.pet.allow_native_visible(dict(state, **change), active))
+                self.assertTrue(self.pet.allow_native_visible(state, True))
+                self.pet.apply_native_hidden(False)
+                self.assertTrue(self.pet.isVisible())
 
     def test_user_exit_cannot_hide_a_replacement_host_with_the_same_pid(self):
         self.pet.host_app_started_at = 10.0

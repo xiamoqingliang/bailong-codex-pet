@@ -107,6 +107,7 @@ def create_activity_cards(original, pet, on_activate=None):
             self.on_activate = on_activate
             self.sessions = []
             self.current_key = None
+            self._manual_selection = False
             self._active = True
             self._syncing = False
             self._menu = None
@@ -186,15 +187,15 @@ def create_activity_cards(original, pet, on_activate=None):
 
         def set_sessions(self, values):
             incoming = normalize_sessions(values)
-            old_priority = STATE_PRIORITY[self.sessions[0]['state']] if self.sessions else 99
             if incoming == self.sessions:
                 self.sync_visibility()
                 return
             self.sessions = incoming
-            keys = {item['key'] for item in incoming}
-            if (self.current_key not in keys or
-                    (incoming and STATE_PRIORITY[incoming[0]['state']] < old_priority)):
+            current = self.current_session
+            if current is None or (not self._manual_selection and
+                                   STATE_PRIORITY[incoming[0]['state']] < STATE_PRIORITY[current['state']]):
                 self.current_key = incoming[0]['key'] if incoming else None
+                self._manual_selection = False
             if not incoming and self._menu is not None:
                 self._menu.hide()
             self._layout_cards()
@@ -261,13 +262,13 @@ def create_activity_cards(original, pet, on_activate=None):
             if not self.sessions:
                 return
             index = next((i for i, item in enumerate(self.sessions) if item['key'] == self.current_key), 0)
-            self.current_key = self.sessions[(index + 1) % len(self.sessions)]['key']
-            self._render_current()
+            self.select_session(self.sessions[(index + 1) % len(self.sessions)]['key'])
 
         def select_session(self, key, activate=False):
             if not any(item['key'] == key for item in self.sessions):
                 return
             self.current_key = key
+            self._manual_selection = True
             self._render_current()
             if activate:
                 self.activate_current()
